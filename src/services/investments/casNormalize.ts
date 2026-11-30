@@ -33,12 +33,25 @@ export interface Refusal {
   message: string;
 }
 
+export type AssetClass = "mutual_fund" | "in_stock" | "us_stock";
+export type Currency = "INR" | "USD";
+export type SourceKind =
+  | "cas_detailed"
+  | "groww_orders"
+  | "groww_holdings"
+  | "indmoney_trades"
+  | "indmoney_holdings";
+
 export interface NormalizedAsset {
   identity_key: string;
-  asset_class: "mutual_fund";
+  asset_class: AssetClass;
   name: string;
-  isin: string;
-  currency: "INR";
+  isin: string | null;
+  ticker?: string | null;
+  exchange?: string | null;
+  currency: Currency;
+  /** Which price feed values this asset: amfi, nse or alphavantage. */
+  price_source?: string | null;
 }
 
 export interface NormalizedTransaction {
@@ -51,22 +64,29 @@ export interface NormalizedTransaction {
   units: string | null;
   price: string | null;
   amount: string | null;
-  currency: "INR";
+  currency: Currency;
+  /** INR per unit of `currency`, fixed at import. Null for INR rows. */
+  fx_rate?: string | null;
+  /** The date of the published rate used, on or before txn_date. */
+  fx_rate_date?: string | null;
   amount_inr: string | null;
   source_key: string;
+  /** Shared by two sources reporting the same trade under different keys. */
+  match_key?: string | null;
 }
 
 export interface NormalizedObservation {
   identity_key: string;
   account_ref: string;
   as_of: string;
-  opening_units: string;
+  opening_units: string | null;
   units: string;
   value: string | null;
 }
 
 export interface NormalizedImport {
-  source_kind: "cas_detailed";
+  source_kind: SourceKind;
+  account_ref?: string | null;
   period_start: string;
   period_end: string;
   assets: NormalizedAsset[];
@@ -77,9 +97,10 @@ export interface NormalizedImport {
 export interface SchemeSummary {
   identity_key: string;
   name: string;
-  isin: string;
+  isin: string | null;
   account_ref: string;
-  closing_units: string;
+  /** Units the file says are held. Null when the file has no holdings (broker trade exports). */
+  closing_units: string | null;
 }
 
 const TXN_TYPE: Record<string, string> = {
@@ -163,6 +184,7 @@ export function normalizeCas(parsed: ParsedCas): {
         name: scheme.scheme,
         isin: scheme.isin,
         currency: "INR",
+        price_source: "amfi",
       });
       schemes.push({
         identity_key: identityKey,

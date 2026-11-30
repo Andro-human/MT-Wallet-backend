@@ -5,6 +5,8 @@ import { parseCasPdf } from "../services/investments/casParse.js";
 import { runStatementImport, type ImportDeps } from "../services/investments/importService.js";
 import { commitStatementImport, fetchExistingLedger } from "../services/investments/store.js";
 import { refreshMutualFundNavs } from "../services/investments/navRefresh.js";
+import { usdInrLookup } from "../services/investments/fx.js";
+import { refreshAlphaPrices, refreshNsePrices } from "../services/investments/stockPrices.js";
 
 const router = Router();
 
@@ -18,6 +20,7 @@ const deps: ImportDeps = {
   parse: parseCasPdf,
   fetchExisting: fetchExistingLedger,
   commit: commitStatementImport,
+  fx: usdInrLookup(),
 };
 
 /**
@@ -48,9 +51,12 @@ function importHandler(commit: boolean) {
       res.status(result.status).json(result.body);
 
       if (commit && result.status === 200) {
-        refreshMutualFundNavs().catch((err: Error) => {
-          console.error("[investments] NAV refresh after import failed:", err.message);
-        });
+        const report = (job: string) => (err: Error) => {
+          console.error(`[investments] ${job} after import failed:`, err.message);
+        };
+        refreshMutualFundNavs().catch(report("NAV refresh"));
+        refreshNsePrices().catch(report("NSE price refresh"));
+        refreshAlphaPrices().catch(report("Alpha Vantage refresh"));
       }
     } catch {
       console.error(`[investments] import ${commit ? "commit" : "preview"} failed`);

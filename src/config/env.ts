@@ -72,6 +72,7 @@ export const env = {
   ),
   googleRefreshToken: process.env.GOOGLE_REFRESH_TOKEN,
   gmailLabelName: optionalEnv("GMAIL_LABEL_NAME", "Inbound-Wallet"),
+  alphaVantageApiKey: optionalEnv("ALPHAVANTAGE_API_KEY", ""),
   gcpPubsubTopic: process.env.GCP_PUBSUB_TOPIC, // projects/<PROJECT_ID>/topics/<TOPIC>
   // Single-user mode: api_key of the user this Gmail watch is associated with.
   // We look up their profile row to read/write last_history_id and watch_expires_at.
