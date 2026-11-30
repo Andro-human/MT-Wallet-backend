@@ -1,0 +1,268 @@
+import { env } from "../../config/env.js";
+import * as store from "./store.js";
+import { fetchUsdInrRange } from "./fx.js";
+import { roundDecimal } from "./units.js";
+import { unzip } from "./xlsx.js";
+
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const BROWSER_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36";
+
+const isoDay = (d: Date) => d.toISOString().slice(0, 10);
+const ageMs = (now: Date, at: Date | null) => (at ? now.getTime() - at.getTime() : Infinity);
+
+// ---------------------------------------------------------------- NSE
+
+export interface NsePrice {
+  price: string;
+  date: string;
+}
+
+/**
+ * NSE's daily bhavcopy (2024 format). One row per instrument and series; an
+ * ISIN can appear in several series, so the EQ row wins.
+ */
+export function parseBhavcopy(csv: string): Map<string, NsePrice> {
+  const lines = csv.split(/\r?\n/).filter((l) => l.trim() !== "");
+  const header = (lines.shift() ?? "").split(",");
+  const col = (name: string) => header.indexOf(name);
+  const [iIsin, iClose, iDate, iSeries] = [col("ISIN"), col("ClsPric"), col("TradDt"), col("SctySrs")];
+  if ([iIsin, iClose, iDate, iSeries].some((i) => i < 0)) throw new Error("bhavcopy header not recognised");
+
+  const out = new Map<string, NsePrice & { series: string }>();
+  for (const line of lines) {
+    const cells = line.split(",");
+    const isin = cells[iIsin];
+    const price = roundDecimal(cells[iClose], 6);
+    const date = cells[iDate];
+    const series = cells[iSeries];
+    if (!/^IN[A-Z0-9]{10}$/.test(isin) || !price || Number(price) <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    const seen = out.get(isin);
+    if (!seen || (seen.series !== "EQ" && series === "EQ")) out.set(isin, { price, date, series });
+  }
+  return new Map([...out].map(([isin, p]) => [isin, { price: p.price, date: p.date }]));
+}
+
+/** The latest bhavcopy published on or before `today` (IST), looking back a week. */
+async function fetchLatestBhavcopy(today: Date): Promise<string> {
+  for (let back = 0; back < 7; back++) {
+    const day = new Date(today.getTime() + 5.5 * HOUR_MS - back * DAY_MS);
+    const ymd = isoDay(day).replace(/-/g, "");
+    const url = `https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_${ymd}_F_0000.csv.zip`;
+    const response = await fetch(url, { headers: { "User-Agent": BROWSER_UA } });
+    if (response.status === 404) continue;
+    if (!response.ok) throw new Error(`NSE bhavcopy returned HTTP ${response.status}`);
+    const entries = unzip(new Uint8Array(await response.arrayBuffer()));
+    const csv = [...entries.entries()].find(([name]) => name.toLowerCase().endsWith(".csv"))?.[1];
+    if (!csv) throw new Error("NSE bhavcopy zip had no CSV");
+    return csv.toString("utf8");
+  }
+  throw new Error("No NSE bhavcopy found in the last 7 days");
+}
+
+export interface NseDeps {
+  listAssets: typeof store.listAssetsByPriceSource;
+  assetIdsWithAnyPrice: typeof store.assetIdsWithAnyPrice;
+  statuses: typeof store.getSourceStatuses;
+  fetchCsv: (today: Date) => Promise<string>;
+  upsertPrices: typeof store.upsertPrices;
+  recordResult: typeof store.recordSourceResult;
+  now: () => Date;
+}
+
+const nseDefaults: NseDeps = {
+  listAssets: store.listAssetsByPriceSource,
+  assetIdsWithAnyPrice: store.assetIdsWithAnyPrice,
+  statuses: store.getSourceStatuses,
+  fetchCsv: fetchLatestBhavcopy,
+  upsertPrices: store.upsertPrices,
+  recordResult: store.recordSourceResult,
+  now: () => new Date(),
+};
+
+/**
+ * Fetches when the last success is over 6 hours old, or when a stock has no
+ * price yet and nothing was tried in the last hour. The hour keeps an ISIN
+ * NSE does not list from causing a download every tick.
+ */
+export async function refreshNsePrices(deps: NseDeps = nseDefaults): Promise<{ fetched: boolean; priced: number; missing: number }> {
+  const assets = (await deps.listAssets("nse")).filter((a) => a.isin);
+  if (assets.length === 0) return { fetched: false, priced: 0, missing: 0 };
+  const now = deps.now();
+  const [status] = (await deps.statuses("nse")).filter((s) => s.source === "nse");
+  const lastTry = Math.min(ageMs(now, status?.lastSuccess ?? null), ageMs(now, status?.lastError ?? null));
+  const priced = await deps.assetIdsWithAnyPrice(assets.map((a) => a.id));
+  const stale = ageMs(now, status?.lastSuccess ?? null) > 6 * HOUR_MS;
+  const unpricedDue = assets.some((a) => !priced.has(a.id)) && lastTry > HOUR_MS;
+  if (!stale && !unpricedDue) return { fetched: false, priced: 0, missing: 0 };
+
+  let prices: Map<string, NsePrice>;
+  try {
+    prices = parseBhavcopy(await deps.fetchCsv(now));
+    if (prices.size === 0) throw new Error("NSE bhavcopy had no readable rows");
+  } catch (err) {
+    await deps.recordResult("nse", (err as Error).message);
+    throw err;
+  }
+  const rows = assets.flatMap((a) => {
+    const p = prices.get(a.isin!);
+    return p ? [{ asset_id: a.id, price_date: p.date, price: p.price, source: "nse", currency: "INR" }] : [];
+  });
+  await deps.upsertPrices(rows);
+  await deps.recordResult("nse", null);
+  return { fetched: true, priced: rows.length, missing: assets.length - rows.length };
+}
+
+// ------------------------------------------------------- Alpha Vantage
+
+/** Free tier allows 25 calls a day; a margin is kept for manual checks. */
+const ALPHA_DAILY_CALLS = 20;
+/** US and London both close by 21:00 UTC; after 22:00 the day's close is in. */
+const ALPHA_AFTER_UTC_HOUR = 22;
+
+export type AlphaResult =
+  | { kind: "prices"; rows: { date: string; close: string }[] }
+  | { kind: "limited" }
+  | { kind: "error"; message: string };
+
+/** Alpha Vantage reports its rate limit as HTTP 200 with an Information or Note body. */
+export function parseAlphaDaily(body: unknown): AlphaResult {
+  const json = (body ?? {}) as Record<string, unknown>;
+  if (typeof json.Information === "string" || typeof json.Note === "string") return { kind: "limited" };
+  if (typeof json["Error Message"] === "string") return { kind: "error", message: "symbol not recognised" };
+  const series = json["Time Series (Daily)"] as Record<string, Record<string, string>> | undefined;
+  if (!series || typeof series !== "object") return { kind: "error", message: "no time series in response" };
+  const rows = Object.entries(series)
+    .map(([date, bar]) => ({ date, close: roundDecimal(bar?.["4. close"], 6) }))
+    .filter((r): r is { date: string; close: string } => /^\d{4}-\d{2}-\d{2}$/.test(r.date) && !!r.close && Number(r.close) > 0);
+  return rows.length > 0 ? { kind: "prices", rows } : { kind: "error", message: "empty time series" };
+}
+
+export const alphaSymbol = (ticker: string, exchange: string | null) =>
+  exchange === "LSE" ? `${ticker}.LON` : ticker;
+
+async function fetchAlphaDaily(symbol: string): Promise<unknown> {
+  const url = `https://www.alphavantage.co/query?function=TIME_SERIES_DAILY&symbol=${encodeURIComponent(symbol)}&apikey=${encodeURIComponent(env.alphaVantageApiKey)}`;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Alpha Vantage returned HTTP ${response.status}`);
+  return response.json();
+}
+
+export interface AlphaDeps {
+  listAssets: typeof store.listAssetsByPriceSource;
+  assetIdsWithAnyPrice: typeof store.assetIdsWithAnyPrice;
+  statuses: typeof store.getSourceStatuses;
+  fetchDaily: (symbol: string) => Promise<unknown>;
+  upsertPrices: typeof store.upsertPrices;
+  recordResult: typeof store.recordSourceResult;
+  hasKey: () => boolean;
+  now: () => Date;
+}
+
+const alphaDefaults: AlphaDeps = {
+  listAssets: store.listAssetsByPriceSource,
+  assetIdsWithAnyPrice: store.assetIdsWithAnyPrice,
+  statuses: store.getSourceStatuses,
+  fetchDaily: fetchAlphaDaily,
+  upsertPrices: store.upsertPrices,
+  recordResult: store.recordSourceResult,
+  hasKey: () => env.alphaVantageApiKey !== "",
+  now: () => new Date(),
+};
+
+/**
+ * One call per ticker per UTC day, after the close, plus one same-day call
+ * for a ticker that has never been priced. Calls are counted from the
+ * per-ticker status rows, so a restart cannot spend the quota twice, and a
+ * rate-limit reply stops the run for the day.
+ */
+export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promise<{ calls: number; priced: number }> {
+  if (!deps.hasKey()) return { calls: 0, priced: 0 };
+  const assets = (await deps.listAssets("alphavantage")).filter((a) => a.ticker);
+  if (assets.length === 0) return { calls: 0, priced: 0 };
+
+  const now = deps.now();
+  const today = isoDay(now);
+  const statuses = await deps.statuses("alphavantage");
+  const triedToday = (s: store.SourceStatus) =>
+    (s.lastSuccess && isoDay(s.lastSuccess) === today) || (s.lastError && isoDay(s.lastError) === today);
+  const limitedToday = statuses.some((s) => s.source === "alphavantage" && s.lastError && isoDay(s.lastError) === today);
+  let budget = ALPHA_DAILY_CALLS - statuses.filter((s) => s.source !== "alphavantage" && triedToday(s)).length;
+  if (limitedToday || budget <= 0) return { calls: 0, priced: 0 };
+
+  const priced = await deps.assetIdsWithAnyPrice(assets.map((a) => a.id));
+  const afterClose = now.getUTCHours() >= ALPHA_AFTER_UTC_HOUR;
+  let calls = 0;
+  let pricedCount = 0;
+  for (const asset of assets) {
+    const symbol = alphaSymbol(asset.ticker!, asset.exchange);
+    const key = `alphavantage:${symbol}`;
+    const status = statuses.find((s) => s.source === key);
+    if (status && triedToday(status)) continue;
+    if (!afterClose && priced.has(asset.id)) continue;
+    if (budget <= 0) break;
+
+    budget -= 1;
+    calls += 1;
+    let result: AlphaResult;
+    try {
+      result = parseAlphaDaily(await deps.fetchDaily(symbol));
+    } catch (err) {
+      result = { kind: "error", message: (err as Error).message };
+    }
+    if (result.kind === "limited") {
+      await deps.recordResult("alphavantage", "rate limited");
+      break;
+    }
+    if (result.kind === "error") {
+      await deps.recordResult(key, result.message);
+      continue;
+    }
+    await deps.upsertPrices(
+      result.rows.map((r) => ({ asset_id: asset.id, price_date: r.date, price: r.close, source: "alphavantage", currency: "USD" })),
+    );
+    await deps.recordResult(key, null);
+    pricedCount += 1;
+  }
+  return { calls, priced: pricedCount };
+}
+
+// ------------------------------------------------------------- USD/INR
+
+export interface FxRefreshDeps {
+  hasUsdAssets: () => Promise<boolean>;
+  statuses: typeof store.getSourceStatuses;
+  fetchRange: typeof fetchUsdInrRange;
+  save: typeof store.upsertFxRates;
+  recordResult: typeof store.recordSourceResult;
+  now: () => Date;
+}
+
+const fxDefaults: FxRefreshDeps = {
+  hasUsdAssets: async () => (await store.listAssetsByPriceSource("alphavantage")).length > 0,
+  statuses: store.getSourceStatuses,
+  fetchRange: fetchUsdInrRange,
+  save: store.upsertFxRates,
+  recordResult: store.recordSourceResult,
+  now: () => new Date(),
+};
+
+/** Keeps the last two weeks of published USD/INR rates, refreshed every 6 hours. */
+export async function refreshUsdInr(deps: FxRefreshDeps = fxDefaults): Promise<{ fetched: boolean; saved: number }> {
+  if (!(await deps.hasUsdAssets())) return { fetched: false, saved: 0 };
+  const now = deps.now();
+  const [status] = (await deps.statuses("frankfurter")).filter((s) => s.source === "frankfurter");
+  if (ageMs(now, status?.lastSuccess ?? null) < 6 * HOUR_MS) return { fetched: false, saved: 0 };
+  try {
+    const published = await deps.fetchRange(isoDay(new Date(now.getTime() - 14 * DAY_MS)), isoDay(now));
+    await deps.save(
+      [...published].map(([rate_date, inr_per_unit]) => ({ currency: "USD", rate_date, inr_per_unit, source: "frankfurter" })),
+    );
+    await deps.recordResult("frankfurter", null);
+    return { fetched: true, saved: published.size };
+  } catch (err) {
+    await deps.recordResult("frankfurter", (err as Error).message);
+    throw err;
+  }
+}

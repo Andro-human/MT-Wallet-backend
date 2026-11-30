@@ -25,12 +25,15 @@ function fakeDeps(overrides: Partial<ImportDeps> = {}) {
       }
       return { import_id: `imp-${commits.length}`, added, skipped: payload.transactions.length - added };
     },
+    fx: async () => new Map(),
     ...overrides,
   };
   return { deps, commits };
 }
 
-const input = (commit: boolean) => ({ userId: "u1", bytes: new Uint8Array([1]), password: "pw", commit });
+const PDF = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31]);
+const XLSX = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+const input = (commit: boolean, bytes = PDF) => ({ userId: "u1", bytes, password: "pw", commit });
 
 test("preview reports the statement and writes nothing", async () => {
   const { deps, commits } = fakeDeps();
@@ -46,8 +49,8 @@ test("committing twice adds rows once", async () => {
   const { deps } = fakeDeps();
   const first = await runStatementImport(input(true), deps);
   const second = await runStatementImport(input(true), deps);
-  assert.deepEqual(first.body, { success: true, import_id: "imp-1", added: 17, skipped: 0 });
-  assert.deepEqual(second.body, { success: true, import_id: "imp-2", added: 0, skipped: 17 });
+  assert.deepEqual(first.body, { success: true, import_id: "imp-1", added: 17, skipped: 0, upgraded: 0 });
+  assert.deepEqual(second.body, { success: true, import_id: "imp-2", added: 0, skipped: 17, upgraded: 0 });
 });
 
 test("a wrong password and an unreadable file get fixed messages", async () => {
@@ -97,4 +100,57 @@ test("a value the reader cannot interpret fails the import, not the server", asy
   odd.folios![0].schemes[0].transactions[0].amount = "12.3.4";
   const result = await runStatementImport(input(true), fakeDeps({ parse: async () => odd }).deps);
   assert.equal(result.status, 400);
+});
+
+test("a file that is neither a PDF nor a workbook is refused without parsing", async () => {
+  let parsed = false;
+  const result = await runStatementImport(input(false, new Uint8Array([1, 2, 3, 4, 5])), fakeDeps({
+    parse: async () => { parsed = true; return syntheticCas(); },
+  }).deps);
+  assert.equal(result.status, 400);
+  assert.equal(parsed, false);
+});
+
+const growwOrders = [
+  ["Name", "Someone"],
+  ["Unique Client Code", "UCC1"],
+  [],
+  ["Order history for stocks from 01-04-2020 to 30-11-2026"],
+  [],
+  ["Stock name", "Symbol", "ISIN", "Type", "Quantity", "Value", "Exchange", "Exchange Order Id", "Execution date and time", "Order status"],
+  ["EXAMPLE LTD", "EXMPL", "INE000A01011", "BUY", "10.0", "1000.0", "NSE", "1100000000000001", "02-01-2026 10:00 AM", "Executed"],
+];
+
+test("a broker workbook is routed to its reader and previewed", async () => {
+  const { deps, commits } = fakeDeps({ readSheet: () => growwOrders });
+  const result = await runStatementImport(input(false, XLSX), deps);
+  assert.equal(result.status, 200);
+  assert.ok("funds" in result.body);
+  assert.equal(result.body.statement.kind, "groww_orders");
+  assert.equal(result.body.new_count, 1);
+  assert.equal(result.body.funds[0].reconciled, null);
+  assert.equal(commits.length, 0);
+});
+
+test("a holdings file that disagrees with the ledger is a note, not a refusal", async () => {
+  const holdings = [
+    ["Unique Client Code", "UCC1"],
+    ["Holdings statement for stocks as on 30-11-2026"],
+    ["Stock Name", "ISIN", "Quantity", "Average buy price"],
+    ["EXAMPLE LTD", "INE000A01011", "12", "100"],
+  ];
+  const { deps, commits } = fakeDeps({ readSheet: () => holdings });
+  const preview = await runStatementImport(input(false, XLSX), deps);
+  assert.ok("notes" in preview.body);
+  assert.deepEqual(preview.body.refusals, []);
+  assert.equal(preview.body.notes[0].code, "units_differ");
+  const commit = await runStatementImport(input(true, XLSX), deps);
+  assert.equal(commit.status, 200);
+  assert.equal(commits[0].observations[0].units, "12");
+});
+
+test("a spreadsheet from somewhere else is unsupported", async () => {
+  const result = await runStatementImport(input(false, XLSX), fakeDeps({ readSheet: () => [["Date", "Amount"]] }).deps);
+  assert.equal(result.status, 400);
+  assert.equal("code" in result.body && result.body.code, "unsupported");
 });
