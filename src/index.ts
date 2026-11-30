@@ -43,6 +43,7 @@ async function main() {
     subscriptionSync,
     { default: investmentRoutes },
     investmentNavs,
+    stockPrices,
   ] = await Promise.all([
     import("express"),
     import("cors"),
@@ -60,6 +61,7 @@ async function main() {
     import("./services/subscriptionSync.js"),
     import("./routes/investments.js"),
     import("./services/investments/navRefresh.js"),
+    import("./services/investments/stockPrices.js"),
   ]);
 
   console.log("[startup] All modules loaded successfully.");
@@ -191,6 +193,15 @@ async function main() {
   const refreshNavs = () => {
     investmentNavs.refreshMutualFundNavs().catch((err: Error) => {
       console.error("[investments] NAV refresh failed:", err.message);
+    });
+    stockPrices.refreshNsePrices().catch((err: Error) => {
+      console.error("[investments] NSE price refresh failed:", err.message);
+    });
+    stockPrices.refreshUsdInr().catch((err: Error) => {
+      console.error("[investments] USD/INR refresh failed:", err.message);
+    });
+    stockPrices.refreshAlphaPrices().catch((err: Error) => {
+      console.error("[investments] Alpha Vantage refresh failed:", err.message);
     });
   };
   setTimeout(refreshNavs, 10_000).unref();

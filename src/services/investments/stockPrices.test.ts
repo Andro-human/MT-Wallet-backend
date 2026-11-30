@@ -1,0 +1,193 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  alphaSymbol,
+  parseAlphaDaily,
+  parseBhavcopy,
+  refreshAlphaPrices,
+  refreshNsePrices,
+  refreshUsdInr,
+  type AlphaDeps,
+  type NseDeps,
+} from "./stockPrices.js";
+import type { SourceStatus } from "./store.js";
+
+const BHAV_HEADER =
+  "TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,XpryDt,FininstrmActlXpryDt,StrkPric,OptnTp,FinInstrmNm,OpnPric,HghPric,LwPric,ClsPric,LastPric,PrvsClsgPric";
+const bhavRow = (isin: string, series: string, close: string) =>
+  `2026-11-30,2026-11-30,CM,NSE,STK,1,${isin},SYM,${series},,,,,NAME,1,1,1,${close},1,1`;
+
+test("the bhavcopy gives each ISIN's close, preferring the EQ series", () => {
+  const prices = parseBhavcopy([
+    BHAV_HEADER,
+    bhavRow("INE000A01011", "BE", "100.10"),
+    bhavRow("INE000A01011", "EQ", "513.20"),
+    bhavRow("INE000B01012", "EQ", "999.99"),
+    bhavRow("not-an-isin", "EQ", "5"),
+  ].join("\n"));
+  assert.deepEqual(prices.get("INE000A01011"), { price: "513.2", date: "2026-11-30" });
+  assert.equal(prices.get("INE000B01012")?.price, "999.99");
+  assert.equal(prices.size, 2);
+});
+
+test("a bhavcopy in an unknown layout is an error, not an empty price list", () => {
+  assert.throws(() => parseBhavcopy("A,B,C\n1,2,3"), /header/);
+});
+
+const nseFake = (over: Partial<NseDeps> & { status?: Partial<SourceStatus> } = {}) => {
+  const calls = { fetches: 0, prices: [] as unknown[], results: [] as (string | null)[] };
+  const deps: NseDeps = {
+    listAssets: async () => [{ id: "a1", isin: "INE000A01011", ticker: "SYM", exchange: "NSE" }],
+    assetIdsWithAnyPrice: async () => new Set<string>(),
+    statuses: async () => (over.status ? [{ source: "nse", lastSuccess: null, lastError: null, ...over.status }] : []),
+    fetchCsv: async () => { calls.fetches += 1; return [BHAV_HEADER, bhavRow("INE000A01011", "EQ", "513.20")].join("\n"); },
+    upsertPrices: async (rows) => { calls.prices.push(...rows); },
+    recordResult: async (_s, e) => { calls.results.push(e); },
+    now: () => new Date("2026-12-01T12:00:00Z"),
+    ...over,
+  };
+  return { deps, calls };
+};
+
+test("an unpriced stock is priced from NSE in rupees", async () => {
+  const { deps, calls } = nseFake();
+  assert.deepEqual(await refreshNsePrices(deps), { fetched: true, priced: 1, missing: 0 });
+  assert.deepEqual(calls.prices, [{ asset_id: "a1", price_date: "2026-11-30", price: "513.2", source: "nse", currency: "INR" }]);
+});
+
+test("NSE is not downloaded again within six hours once everything is priced", async () => {
+  const { deps, calls } = nseFake({
+    status: { lastSuccess: new Date("2026-12-01T08:00:00Z") },
+    assetIdsWithAnyPrice: async () => new Set(["a1"]),
+  });
+  assert.equal((await refreshNsePrices(deps)).fetched, false);
+  assert.equal(calls.fetches, 0);
+});
+
+test("an ISIN NSE does not list is retried at most hourly, not every tick", async () => {
+  const { deps, calls } = nseFake({ status: { lastSuccess: new Date("2026-12-01T11:30:00Z") } });
+  assert.equal((await refreshNsePrices(deps)).fetched, false);
+  assert.equal(calls.fetches, 0);
+});
+
+test("a failed NSE download is recorded and stored prices are left alone", async () => {
+  const { deps, calls } = nseFake({ fetchCsv: async () => { throw new Error("HTTP 403"); } });
+  await assert.rejects(refreshNsePrices(deps), /403/);
+  assert.deepEqual(calls.prices, []);
+  assert.deepEqual(calls.results, ["HTTP 403"]);
+});
+
+test("Alpha Vantage's rate-limit and error bodies are told apart from prices", () => {
+  assert.deepEqual(parseAlphaDaily({ Information: "rate limit" }), { kind: "limited" });
+  assert.deepEqual(parseAlphaDaily({ Note: "slow down" }), { kind: "limited" });
+  assert.equal(parseAlphaDaily({ "Error Message": "Invalid API call" }).kind, "error");
+  assert.equal(parseAlphaDaily({}).kind, "error");
+  assert.deepEqual(
+    parseAlphaDaily({ "Time Series (Daily)": { "2026-11-27": { "4. close": "150.4900" } } }),
+    { kind: "prices", rows: [{ date: "2026-11-27", close: "150.49" }] },
+  );
+});
+
+test("London listings use Alpha Vantage's .LON suffix", () => {
+  assert.equal(alphaSymbol("VWRA", "LSE"), "VWRA.LON");
+  assert.equal(alphaSymbol("NVDA", "US"), "NVDA");
+});
+
+const alphaFake = (over: Partial<AlphaDeps> & { statusRows?: SourceStatus[]; at?: string } = {}) => {
+  const calls = { symbols: [] as string[], prices: [] as { asset_id: string; currency?: string }[], results: [] as [string, string | null][] };
+  const deps: AlphaDeps = {
+    listAssets: async () => [
+      { id: "nvda", isin: null, ticker: "NVDA", exchange: "US" },
+      { id: "vwra", isin: null, ticker: "VWRA", exchange: "LSE" },
+    ],
+    assetIdsWithAnyPrice: async () => new Set<string>(),
+    statuses: async () => over.statusRows ?? [],
+    fetchDaily: async (symbol) => {
+      calls.symbols.push(symbol);
+      return { "Time Series (Daily)": { "2026-11-30": { "4. close": "100" } } };
+    },
+    upsertPrices: async (rows) => { calls.prices.push(...rows); },
+    recordResult: async (s, e) => { calls.results.push([s, e]); },
+    hasKey: () => true,
+    now: () => new Date(over.at ?? "2026-12-01T23:00:00Z"),
+    ...over,
+  };
+  return { deps, calls };
+};
+
+test("each ticker is priced once a day after the close, in dollars", async () => {
+  const { deps, calls } = alphaFake();
+  assert.deepEqual(await refreshAlphaPrices(deps), { calls: 2, priced: 2 });
+  assert.deepEqual(calls.symbols, ["NVDA", "VWRA.LON"]);
+  assert.equal(calls.prices[0].currency, "USD");
+});
+
+test("a ticker already tried today is not called again", async () => {
+  const { deps, calls } = alphaFake({
+    statusRows: [{ source: "alphavantage:NVDA", lastSuccess: new Date("2026-12-01T22:30:00Z"), lastError: null }],
+  });
+  await refreshAlphaPrices(deps);
+  assert.deepEqual(calls.symbols, ["VWRA.LON"]);
+});
+
+test("an unknown ticker costs one call a day, not one per tick", async () => {
+  const { deps, calls } = alphaFake({
+    statusRows: [{ source: "alphavantage:VWRA.LON", lastSuccess: null, lastError: new Date("2026-12-01T09:00:00Z") }],
+    at: "2026-12-01T10:00:00Z",
+  });
+  await refreshAlphaPrices(deps);
+  assert.deepEqual(calls.symbols, ["NVDA"]);
+});
+
+test("before the close only never-priced tickers are fetched", async () => {
+  const { deps, calls } = alphaFake({ at: "2026-12-01T15:00:00Z", assetIdsWithAnyPrice: async () => new Set(["nvda"]) });
+  await refreshAlphaPrices(deps);
+  assert.deepEqual(calls.symbols, ["VWRA.LON"]);
+});
+
+test("a rate-limit reply stops the run and blocks the rest of the day", async () => {
+  const limited = alphaFake({ fetchDaily: async (s) => { limited.calls.symbols.push(s); return { Information: "limit" }; } });
+  await refreshAlphaPrices(limited.deps);
+  assert.deepEqual(limited.calls.symbols, ["NVDA"]);
+  assert.deepEqual(limited.calls.results, [["alphavantage", "rate limited"]]);
+
+  const later = alphaFake({
+    statusRows: [{ source: "alphavantage", lastSuccess: null, lastError: new Date("2026-12-01T22:10:00Z") }],
+  });
+  assert.deepEqual(await refreshAlphaPrices(later.deps), { calls: 0, priced: 0 });
+});
+
+test("the daily call budget is never exceeded", async () => {
+  const tried: SourceStatus[] = Array.from({ length: 19 }, (_, i) => ({
+    source: `alphavantage:T${i}`,
+    lastSuccess: new Date("2026-12-01T22:05:00Z"),
+    lastError: null,
+  }));
+  const { deps, calls } = alphaFake({ statusRows: tried });
+  assert.equal((await refreshAlphaPrices(deps)).calls, 1);
+  assert.equal(calls.symbols.length, 1);
+});
+
+test("without an API key nothing is called", async () => {
+  const { deps, calls } = alphaFake({ hasKey: () => false });
+  assert.deepEqual(await refreshAlphaPrices(deps), { calls: 0, priced: 0 });
+  assert.equal(calls.symbols.length, 0);
+});
+
+test("USD/INR is refreshed only when US holdings exist and the last fetch is over six hours old", async () => {
+  let fetches = 0;
+  const saved: unknown[] = [];
+  const base = {
+    hasUsdAssets: async () => true,
+    statuses: async () => [] as SourceStatus[],
+    fetchRange: async () => { fetches += 1; return new Map([["2026-11-27", "93"]]); },
+    save: async (rows: unknown[]) => { saved.push(...rows); },
+    recordResult: async () => {},
+    now: () => new Date("2026-12-01T12:00:00Z"),
+  };
+  assert.deepEqual(await refreshUsdInr(base), { fetched: true, saved: 1 });
+  assert.deepEqual(saved, [{ currency: "USD", rate_date: "2026-11-27", inr_per_unit: "93", source: "frankfurter" }]);
+  await refreshUsdInr({ ...base, statuses: async () => [{ source: "frankfurter", lastSuccess: new Date("2026-12-01T09:00:00Z"), lastError: null }] });
+  await refreshUsdInr({ ...base, hasUsdAssets: async () => false });
+  assert.equal(fetches, 1);
+});

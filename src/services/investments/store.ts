@@ -79,15 +79,28 @@ export async function assetIdsWithAnyPrice(assetIds: string[]): Promise<Set<stri
 }
 
 export async function upsertPrices(
-  rows: { asset_id: string; price_date: string; price: string; source: string }[],
+  rows: { asset_id: string; price_date: string; price: string; source: string; currency?: string }[],
 ): Promise<void> {
   if (rows.length === 0) return;
   const { error } = await supabase
     .from("asset_prices")
-    .upsert(rows.map((row) => ({ ...row, currency: "INR", fetched_at: new Date().toISOString() })), {
-      onConflict: "asset_id,price_date",
-    });
+    .upsert(
+      rows.map((row) => ({ ...row, currency: row.currency ?? "INR", fetched_at: new Date().toISOString() })),
+      { onConflict: "asset_id,price_date" },
+    );
   if (error) throw new Error(`price upsert failed: ${error.message}`);
+}
+
+export async function upsertFxRates(
+  rows: { currency: string; rate_date: string; inr_per_unit: string; source: string }[],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const { error } = await supabase
+    .from("fx_rates")
+    .upsert(rows.map((row) => ({ ...row, fetched_at: new Date().toISOString() })), {
+      onConflict: "currency,rate_date",
+    });
+  if (error) throw new Error(`fx rate upsert failed: ${error.message}`);
 }
 
 export async function setFundIdentity(
@@ -115,4 +128,40 @@ export async function recordSourceResult(source: string, errorMessage: string | 
     : { source, last_error_at: now, last_error: errorMessage.slice(0, 300) };
   const { error } = await supabase.from("price_source_status").upsert(row, { onConflict: "source" });
   if (error) console.error("[investments] could not record price source status:", error.message);
+}
+
+export interface PricedAsset {
+  id: string;
+  isin: string | null;
+  ticker: string | null;
+  exchange: string | null;
+}
+
+export async function listAssetsByPriceSource(priceSource: string): Promise<PricedAsset[]> {
+  const { data, error } = await supabase
+    .from("assets")
+    .select("id, isin, ticker, exchange")
+    .eq("price_source", priceSource);
+  if (error) throw new Error(`asset lookup failed: ${error.message}`);
+  return (data ?? []) as PricedAsset[];
+}
+
+export interface SourceStatus {
+  source: string;
+  lastSuccess: Date | null;
+  lastError: Date | null;
+}
+
+/** Status rows whose source equals `source` or starts with `${source}:`. */
+export async function getSourceStatuses(source: string): Promise<SourceStatus[]> {
+  const { data, error } = await supabase
+    .from("price_source_status")
+    .select("source, last_success_at, last_error_at")
+    .or(`source.eq.${source},source.like.${source}:*`);
+  if (error) throw new Error(`price source status lookup failed: ${error.message}`);
+  return (data ?? []).map((row: { source: string; last_success_at: string | null; last_error_at: string | null }) => ({
+    source: row.source,
+    lastSuccess: row.last_success_at ? new Date(row.last_success_at) : null,
+    lastError: row.last_error_at ? new Date(row.last_error_at) : null,
+  }));
 }
