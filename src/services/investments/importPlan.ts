@@ -1,5 +1,5 @@
 import type { NormalizedImport, Refusal, SchemeSummary } from "./casNormalize.js";
-import { fromScaled, toScaled, withinTolerance } from "./units.js";
+import { fromScaled, toScaled, UNIT_TOLERANCE, withinTolerance } from "./units.js";
 
 export interface ExistingLedgerRow {
   source_key: string;
@@ -11,11 +11,14 @@ export interface ExistingLedgerRow {
 
 export interface FundPreview {
   name: string;
-  isin: string;
+  isin: string | null;
   account_ref: string;
-  closing_units: string;
+  closing_units: string | null;
   derived_units: string;
-  reconciled: boolean;
+  /** Null when the file states no holdings to reconcile against. */
+  reconciled: boolean | null;
+  /** The ledger, with this file, sells more than it ever bought. */
+  short: boolean;
   new_count: number;
   existing_count: number;
 }
@@ -25,6 +28,8 @@ export interface ImportPlan {
   new_count: number;
   existing_count: number;
   refusals: Refusal[];
+  /** Shown in the preview; never block a commit. */
+  notes: Refusal[];
 }
 
 const holdingKey = (identityKey: string, accountRef: string) => `${identityKey}\u0000${accountRef}`;
@@ -62,11 +67,20 @@ export function buildImportPlan(
   }
 
   const refusals: Refusal[] = [];
+  const notes: Refusal[] = [];
   const funds = schemes.map((scheme) => {
     const key = holdingKey(scheme.identity_key, scheme.account_ref);
     const derivedUnits = derived.get(key) ?? 0n;
-    const reconciled = withinTolerance(derivedUnits, toScaled(scheme.closing_units));
-    if (!reconciled) {
+    const short = derivedUnits < -UNIT_TOLERANCE;
+    if (short) {
+      notes.push({
+        code: "incomplete_history",
+        message: `${scheme.name}: more units were sold than bought (${fromScaled(derivedUnits)}). Its earlier purchases are missing, so it will show value only.`,
+      });
+    }
+    const reconciled =
+      scheme.closing_units === null ? null : withinTolerance(derivedUnits, toScaled(scheme.closing_units));
+    if (reconciled === false) {
       refusals.push({
         code: "units_mismatch",
         message: `Units don't add up for ${scheme.name}: the statement says ${scheme.closing_units}, its transactions give ${fromScaled(derivedUnits)}.`,
@@ -79,6 +93,7 @@ export function buildImportPlan(
       closing_units: scheme.closing_units,
       derived_units: fromScaled(derivedUnits),
       reconciled,
+      short,
       new_count: newCount.get(key) ?? 0,
       existing_count: existingCount.get(key) ?? 0,
     };
@@ -89,5 +104,6 @@ export function buildImportPlan(
     new_count: [...newCount.values()].reduce((a, b) => a + b, 0),
     existing_count: [...existingCount.values()].reduce((a, b) => a + b, 0),
     refusals,
+    notes,
   };
 }
