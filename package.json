@@ -10,7 +10,7 @@
     "start": "node dist/index.js",
     "lint": "eslint src/",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/**/*.test.ts"
+    "test": "tsx --test src/*/*.test.ts src/*/*/*.test.ts"
   },
   "keywords": [
     "finance",
@@ -22,6 +22,7 @@
   "dependencies": {
     "@ai-sdk/google": "^2.0.78",
     "@ai-sdk/groq": "^2.0.43",
+    "@chikatina/casparser-js": "1.1.0",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@supabase/supabase-js": "^2.47.0",
     "ai": "^5.0.210",
@@ -29,6 +30,7 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "googleapis": "^173.0.0",
+    "pdfjs-dist": "4.10.38",
     "zod": "^3.25.76"
   },
   "devDependencies": {

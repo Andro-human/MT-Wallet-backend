@@ -41,6 +41,8 @@ async function main() {
     gmailService,
     supabaseService,
     subscriptionSync,
+    { default: investmentRoutes },
+    investmentNavs,
   ] = await Promise.all([
     import("express"),
     import("cors"),
@@ -56,6 +58,8 @@ async function main() {
     import("./services/gmail.js"),
     import("./services/supabase.js"),
     import("./services/subscriptionSync.js"),
+    import("./routes/investments.js"),
+    import("./services/investments/navRefresh.js"),
   ]);
 
   console.log("[startup] All modules loaded successfully.");
@@ -81,6 +85,7 @@ async function main() {
   app.use("/api/enrichment", enrichmentRoutes);
   app.use("/api/review", reviewRoutes);
   app.use("/api/subscriptions", subscriptionRoutes);
+  app.use("/api/investments", investmentRoutes);
   // Before /mcp/:token, which would otherwise take "chat" as a token.
   app.use("/mcp/chat/:token", chatMcpRoutes);
   app.use("/mcp/chat", chatMcpRoutes);
@@ -179,6 +184,17 @@ async function main() {
         console.error("[subscriptions] nightly reconcile failed:", err.message);
       });
   }, 15 * 60 * 1000).unref();
+
+  // ── Mutual fund NAV refresh ───────────────────────────────────────────────
+  // The job decides from the database whether a fetch is due, so ticking often
+  // is cheap and a restart or outage needs no special handling here.
+  const refreshNavs = () => {
+    investmentNavs.refreshMutualFundNavs().catch((err: Error) => {
+      console.error("[investments] NAV refresh failed:", err.message);
+    });
+  };
+  setTimeout(refreshNavs, 10_000).unref();
+  setInterval(refreshNavs, 15 * 60 * 1000).unref();
 }
 
 main().catch((err) => {
