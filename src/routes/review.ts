@@ -1,5 +1,5 @@
 import { Router, type Request, type Response } from "express";
-import { getUserByApiKey } from "../services/supabase.js";
+import { requireApiKey } from "./apiKeyAuth.js";
 import {
   buildReviewPayload,
   buildReviewPayloadWithIds,
@@ -12,22 +12,7 @@ import { findStaleMonths } from "../services/staleMonths.js";
 
 const router = Router();
 
-// Key via header normally; ?api_key= fallback for schedulers that can't set
-// headers (the key then lands in request logs — acceptable for this app).
-async function authenticate(req: Request, res: Response): Promise<{ id: string } | null> {
-  const raw = req.headers["x-api-key"] ?? req.query.api_key;
-  const apiKey = Array.isArray(raw) ? raw[0] : raw;
-  if (!apiKey || typeof apiKey !== "string") {
-    res.status(401).json({ success: false, error: "Missing x-api-key header or api_key query param" });
-    return null;
-  }
-  const user = await getUserByApiKey(apiKey);
-  if (!user) {
-    res.status(401).json({ success: false, error: "Invalid API key" });
-    return null;
-  }
-  return user as { id: string };
-}
+const authenticate = (req: Request, res: Response) => requireApiKey(req, res, { allowQueryKey: true });
 
 function monthParam(req: Request, res: Response): string | null {
   const month = (req.method === "GET" ? req.query.month : req.body?.month) ?? currentIstMonth();

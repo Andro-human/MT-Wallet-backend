@@ -1,7 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import {
-  getUserByApiKey,
   getCategories,
   getSyncRunForUser,
   deleteTransactionBySmsId,
@@ -10,26 +9,12 @@ import {
   addSyncRunUsage,
 } from "../services/supabase.js";
 import { extractTransactionFields } from "../services/ai.js";
+import { requireApiKey } from "./apiKeyAuth.js";
 import { nullifyStringy } from "../services/sanitize.js";
 
 const router = Router();
 
 // ── helpers ─────────────────────────────────────────────────────────────────
-
-type AuthResult = {
-  user?: Awaited<ReturnType<typeof getUserByApiKey>>;
-  error?: string;
-  status?: number;
-};
-
-async function authenticate(req: Request): Promise<AuthResult> {
-  const raw = req.headers["x-api-key"];
-  const apiKey = Array.isArray(raw) ? raw[0] : raw;
-  if (!apiKey) return { error: "Missing x-api-key header", status: 401 };
-  const user = await getUserByApiKey(apiKey);
-  if (!user) return { error: "Invalid API key", status: 401 };
-  return { user };
-}
 
 function parseSmsId(raw: string): number | null {
   // sms_id is a JS-number-shaped hash (sub-13 hex digits). URL param is a string.
@@ -64,12 +49,8 @@ const ManualFieldsSchema = z.object({
 router.post(
   "/:runId/messages/:smsId/mark-transaction",
   async (req: Request, res: Response) => {
-    const auth = await authenticate(req);
-    if (auth.error) {
-      res.status(auth.status as number).json({ success: false, error: auth.error });
-      return;
-    }
-    const user = auth.user!;
+    const user = await requireApiKey(req, res);
+    if (!user) return;
 
     const smsIdParam = String(req.params.smsId ?? "");
     const runIdParam = String(req.params.runId ?? "");
@@ -213,12 +194,8 @@ router.post(
 router.post(
   "/:runId/messages/:smsId/mark-not-transaction",
   async (req: Request, res: Response) => {
-    const auth = await authenticate(req);
-    if (auth.error) {
-      res.status(auth.status as number).json({ success: false, error: auth.error });
-      return;
-    }
-    const user = auth.user!;
+    const user = await requireApiKey(req, res);
+    if (!user) return;
 
     const smsIdParam = String(req.params.smsId ?? "");
     const runIdParam = String(req.params.runId ?? "");
