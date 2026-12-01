@@ -14,8 +14,11 @@ import {
   type PickupStart,
 } from "../services/investments/brokerMailRunner.js";
 import { supabase } from "../services/supabase.js";
+import { manualRouter } from "./investmentsManual.js";
 
 const router = Router();
+
+router.use("/manual", manualRouter());
 
 const MAX_BASE64_CHARS = 4_500_000;
 const ImportBody = z.object({
