@@ -84,7 +84,7 @@ function columnIndex(ref: string): number {
 /**
  * Rows of the workbook's first sheet, by sheet position. Numeric cells come
  * back as the decimal text written in the file, never as JavaScript numbers,
- * so a quantity like 1.234567 is not rounded. Empty rows are kept as [] so
+ * so a quantity like 2.468135791 is not rounded. Empty rows are kept as [] so
  * row positions match the spreadsheet.
  */
 export function readFirstSheet(bytes: Uint8Array): Cell[][] {
