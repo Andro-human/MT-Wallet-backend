@@ -145,7 +145,7 @@ test("mail fetched by Gmail over POP, or with foreign headers above Google's res
     ok: false, code: "fetched_mail",
   });
   assert.deepEqual(verifySender(headers({}, [{ name: "X-Mailer", value: "x" }]), OWNER), { ok: false, code: "untrusted_auth_results" });
-  const trace = ["Delivered-To", "Received", "X-Received", "ARC-Seal", "ARC-Message-Signature", "ARC-Authentication-Results", "Return-Path", "Received", "Received-SPF"]
+  const trace = ["Delivered-To", "Received", "X-Google-Smtp-Source", "X-Received", "ARC-Seal", "ARC-Message-Signature", "ARC-Authentication-Results", "Return-Path", "Received", "Received-SPF"]
     .map((name) => ({ name, value: "x" }));
   assert.equal(verifySender(headers({}, trace), OWNER).ok, true);
 });
