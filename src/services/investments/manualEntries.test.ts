@@ -59,6 +59,7 @@ const fdInput = (over: Record<string, unknown> = {}) =>
     maturity_date: "2026-01-01",
     rate: 7,
     interest: "cumulative",
+    convention: "kotak",
     ...over,
   });
 
@@ -76,7 +77,7 @@ test("saving an FD writes its terms and one principal row under fixed keys", asy
     rate: 7,
     interest: "cumulative",
     frequency: "quarterly",
-    day_basis: "365",
+    convention: "kotak",
     on_maturity: "pay",
     renewed_from: null,
   });
@@ -142,6 +143,8 @@ test("FD input is validated before anything is written", () => {
   assert.equal(FdBody.safeParse({ ...fdInput(), start_date: "2025-02-30" }).success, false);
   assert.equal(FdBody.safeParse({ ...fdInput(), interest: "other" }).success, false);
   assert.equal(FdBody.safeParse({ ...fdInput(), asset_id: "not-a-uuid" }).success, false);
+  assert.equal(FdBody.safeParse({ ...fdInput(), convention: "Kotak Bank" }).success, false);
+  assert.equal(FdBody.safeParse({ ...fdInput(), convention: undefined }).success, false);
   assert.equal(FdBody.safeParse({ ...fdInput(), principal: 1234.56 }).success, true);
 });
 
