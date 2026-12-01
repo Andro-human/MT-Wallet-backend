@@ -33,7 +33,7 @@ export interface Refusal {
   message: string;
 }
 
-export type AssetClass = "mutual_fund" | "in_stock" | "us_stock";
+export type AssetClass = "mutual_fund" | "in_stock" | "us_stock" | "epf";
 export type Currency = "INR" | "USD";
 export type SourceKind =
   | "cas_detailed"
@@ -42,7 +42,8 @@ export type SourceKind =
   | "indmoney_trades"
   | "indmoney_holdings"
   | "groww_contract_note"
-  | "indmoney_email";
+  | "indmoney_email"
+  | "epf_passbook";
 
 export interface NormalizedAsset {
   identity_key: string;
@@ -82,7 +83,8 @@ export interface NormalizedObservation {
   account_ref: string;
   as_of: string;
   opening_units: string | null;
-  units: string;
+  /** Null for a balance with no units (EPF). */
+  units: string | null;
   value: string | null;
 }
 
@@ -94,6 +96,8 @@ export interface NormalizedImport {
   assets: NormalizedAsset[];
   transactions: NormalizedTransaction[];
   observations: NormalizedObservation[];
+  /** Rows of these assets from this source dated from here to period_end, and absent from this file, are removed at commit. */
+  replace_from?: string | null;
 }
 
 export interface SchemeSummary {
