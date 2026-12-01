@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { normalizeCas } from "./casNormalize.js";
+import { normalizeCas, type NormalizedImport } from "./casNormalize.js";
 import { buildImportPlan, type ExistingLedgerRow } from "./importPlan.js";
 import { syntheticCas } from "./__fixtures__/syntheticCas.js";
 
@@ -76,4 +76,21 @@ test("the same fund in two folios is reconciled per folio", () => {
   const plan = buildImportPlan(result.import!, result.schemes, []);
   assert.deepEqual(plan.refusals, []);
   assert.deepEqual(plan.funds.map((f) => [f.account_ref, f.derived_units]), [["1111111 / 0", "250"], ["2222222", "0"]]);
+});
+
+test("crypto is short beyond a millionth of a coin, where a fund is allowed 0.001 units", () => {
+  const imp: NormalizedImport = {
+    source_kind: "coindcx_trades",
+    account_ref: "coindcx",
+    period_start: "2025-04-01",
+    period_end: "2026-03-31",
+    assets: [{ identity_key: "crypto:BTC", asset_class: "crypto", name: "Bitcoin", isin: null, currency: "INR" }],
+    transactions: [
+      { identity_key: "crypto:BTC", account_ref: "coindcx", txn_date: "2025-06-10", txn_type: "sell", raw_type: "SELL", description: null, units: "-0.0005", price: null, amount: "-3000", currency: "INR", amount_inr: "-3000", source_key: "s1" },
+    ],
+    observations: [],
+  };
+  const plan = buildImportPlan(imp, [{ identity_key: "crypto:BTC", name: "Bitcoin", isin: null, account_ref: "coindcx", closing_units: null }], []);
+  assert.equal(plan.funds[0].short, true);
+  assert.equal(plan.notes[0].code, "incomplete_history");
 });

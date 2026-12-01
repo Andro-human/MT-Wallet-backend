@@ -81,31 +81,7 @@ function columnIndex(ref: string): number {
   return index - 1;
 }
 
-/**
- * Rows of the workbook's first sheet, by sheet position. Numeric cells come
- * back as the decimal text written in the file, never as JavaScript numbers,
- * so a quantity like 2.468135791 is not rounded. Empty rows are kept as [] so
- * row positions match the spreadsheet.
- */
-export function readFirstSheet(bytes: Uint8Array): Cell[][] {
-  const entries = unzip(bytes);
-  const workbook = entries.get("xl/workbook.xml")?.toString("utf8");
-  const rels = entries.get("xl/_rels/workbook.xml.rels")?.toString("utf8");
-  if (!workbook || !rels) throw new UnreadableWorkbookError();
-
-  const firstSheetRel = /<sheet\b[^>]*\br:id="([^"]+)"/.exec(workbook)?.[1];
-  const target = [...rels.matchAll(/<Relationship\b([^>]*)\/?>/g)]
-    .map((m) => m[1])
-    .find((attrs) => attrs.includes(`Id="${firstSheetRel}"`));
-  const targetPath = target && /Target="([^"]+)"/.exec(target)?.[1];
-  if (!targetPath) throw new UnreadableWorkbookError();
-  const sheetPath = targetPath.startsWith("/") ? targetPath.slice(1) : `xl/${targetPath.replace(/^\.\//, "")}`;
-  const sheet = entries.get(sheetPath)?.toString("utf8");
-  if (!sheet) throw new UnreadableWorkbookError();
-
-  const shared = [...(entries.get("xl/sharedStrings.xml")?.toString("utf8") ?? "").matchAll(/<si>([\s\S]*?)<\/si>/g)]
-    .map((m) => textOf(m[1]));
-
+function parseSheet(sheet: string, shared: string[]): Cell[][] {
   const rows: Cell[][] = [];
   for (const rowMatch of sheet.matchAll(/<row\b([^>]*?)\/>|<row\b([^>]*)>([\s\S]*?)<\/row>/g)) {
     const attrs = rowMatch[1] ?? rowMatch[2] ?? "";
@@ -120,7 +96,7 @@ export function readFirstSheet(bytes: Uint8Array): Cell[][] {
       let value: Cell = null;
       if (type === "s" && raw !== undefined) value = shared[Number(raw)] ?? null;
       else if (type === "inlineStr") value = textOf(inner);
-      else if (type === "str" || type === "e") value = raw === undefined ? null : unescapeXml(raw);
+      else if (type === "str" || type === "e" || type === "d") value = raw === undefined ? null : unescapeXml(raw);
       else if (type === "b") value = raw === undefined ? null : Number(raw);
       else if (raw !== undefined && raw !== "") value = Number.isFinite(Number(raw)) ? raw.trim() : unescapeXml(raw);
       cells[ref ? columnIndex(ref) : cells.length] = value;
@@ -129,4 +105,67 @@ export function readFirstSheet(bytes: Uint8Array): Cell[][] {
     rows.push(Array.from(cells, (c) => (c === undefined ? null : c)));
   }
   return rows;
+}
+
+export interface Workbook {
+  sheets: { name: string; rows: Cell[][] }[];
+  /** Date serials count from 1904-01-01 instead of 1899-12-30. */
+  date1904: boolean;
+}
+
+/**
+ * Every sheet, in workbook order, by name. Numeric cells come back as the
+ * decimal text written in the file, never as JavaScript numbers, so a
+ * quantity like 2.468135791 is not rounded. Empty rows are kept as [] so row
+ * positions match the spreadsheet. A date cell stays its serial number (or
+ * ISO text for t="d"); see `excelDateTime`.
+ */
+export function readWorkbook(bytes: Uint8Array): Workbook {
+  const entries = unzip(bytes);
+  const workbook = entries.get("xl/workbook.xml")?.toString("utf8");
+  const rels = entries.get("xl/_rels/workbook.xml.rels")?.toString("utf8");
+  if (!workbook || !rels) throw new UnreadableWorkbookError();
+
+  const targets = new Map(
+    [...rels.matchAll(/<Relationship\b([^>]*)\/?>/g)].map((m) => [
+      /\bId="([^"]+)"/.exec(m[1])?.[1] ?? "",
+      /\bTarget="([^"]+)"/.exec(m[1])?.[1] ?? "",
+    ]),
+  );
+  const shared = [...(entries.get("xl/sharedStrings.xml")?.toString("utf8") ?? "").matchAll(/<si>([\s\S]*?)<\/si>/g)]
+    .map((m) => textOf(m[1]));
+
+  const sheets: Workbook["sheets"] = [];
+  for (const m of workbook.matchAll(/<sheet\b([^>]*?)\/?>/g)) {
+    const name = unescapeXml(/\bname="([^"]*)"/.exec(m[1])?.[1] ?? "");
+    const target = targets.get(/\br:id="([^"]+)"/.exec(m[1])?.[1] ?? "");
+    if (!target) throw new UnreadableWorkbookError();
+    const path = target.startsWith("/") ? target.slice(1) : `xl/${target.replace(/^\.\//, "")}`;
+    const sheet = entries.get(path)?.toString("utf8");
+    if (!sheet) throw new UnreadableWorkbookError();
+    sheets.push({ name, rows: parseSheet(sheet, shared) });
+  }
+  if (sheets.length === 0) throw new UnreadableWorkbookError();
+  return { sheets, date1904: /<workbookPr\b[^>]*\bdate1904="(1|true)"/.test(workbook) };
+}
+
+/** Rows of the workbook's first sheet. */
+export function readFirstSheet(bytes: Uint8Array): Cell[][] {
+  return readWorkbook(bytes).sheets[0].rows;
+}
+
+/**
+ * An Excel date-time cell as written: wall-clock date and time with no zone,
+ * to the whole second. Serials are days since the epoch, fraction = time of day.
+ */
+export function excelDateTime(cell: Cell, date1904: boolean): { date: string; time: string } | null {
+  if (cell === null || cell === "") return null;
+  const iso = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}:\d{2}))?/.exec(String(cell));
+  if (iso) return { date: iso[1], time: iso[2] ?? "00:00:00" };
+  const serial = Number(cell);
+  if (!Number.isFinite(serial) || serial <= 0) return null;
+  const seconds = Math.round(serial * 86_400);
+  const epoch = date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
+  const at = new Date(epoch + seconds * 1000).toISOString();
+  return { date: at.slice(0, 10), time: at.slice(11, 19) };
 }

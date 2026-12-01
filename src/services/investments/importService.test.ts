@@ -7,6 +7,7 @@ import type { ExistingLedgerRow } from "./importPlan.js";
 import { syntheticCas } from "./__fixtures__/syntheticCas.js";
 import { syntheticContractNote } from "./__fixtures__/syntheticContractNote.js";
 import { passbookLines, syntheticPassbook, syntheticPassbookSpec, toItems } from "./__fixtures__/syntheticEpfPassbook.js";
+import { coinDcxWorkbook, spotRow, standardTrades } from "./__fixtures__/syntheticCoinDcx.js";
 
 function fakeDeps(overrides: Partial<ImportDeps> = {}) {
   const stored: ExistingLedgerRow[] = [];
@@ -231,4 +232,23 @@ test("an EPF passbook that does not add up is one fixed error naming the failed 
   const result = await runStatementImport(input(false), fakeDeps({ readPdf: async () => toItems(passbookLines(spec)) }).deps);
   assert.equal(result.status, 400);
   assert.equal("code" in result.body && result.body.code, "checks_failed");
+});
+
+test("a CoinDCX report is routed by its sheets, not its cover, and previews each coin", async () => {
+  const { deps, commits } = fakeDeps({ readWorkbook: () => coinDcxWorkbook(standardTrades()), today: () => "2026-12-01" });
+  const preview = await runStatementImport(input(false, XLSX), deps);
+  assert.equal(preview.status, 200);
+  assert.ok("funds" in preview.body);
+  assert.equal(preview.body.statement.kind, "coindcx_trades");
+  assert.deepEqual(preview.body.funds.map((f) => [f.name, f.derived_units]), [["Bitcoin", "0.0015"], ["Ethereum", "0.01"], ["Solana", "0.1"]]);
+  const commit = await runStatementImport(input(true, XLSX), deps);
+  assert.equal(commit.status, 200);
+  assert.equal(commits[0].assets[0].asset_class, "crypto");
+});
+
+test("a CoinDCX report with a bad row lists the refusal", async () => {
+  const wb = coinDcxWorkbook({ spot: [spotRow({ trade: "1", pair: "BTCUSDT", base: "USDT", at: "2025-06-10T10:00:00", price: "1", qty: "1", gross: "1", fee: "0", net: "1" })] });
+  const result = await runStatementImport(input(false, XLSX), fakeDeps({ readWorkbook: () => wb }).deps);
+  assert.equal(result.status, 422);
+  assert.equal("refusals" in result.body && result.body.refusals[0].code, "unsupported_pair");
 });
