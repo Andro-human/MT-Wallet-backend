@@ -19,7 +19,7 @@ export async function fetchExistingLedger(userId: string, identityKeys: string[]
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await supabase
       .from("asset_transactions")
-      .select("id, source_key, asset_id, account_ref, txn_date, units, source_kind, txn_type, amount")
+      .select("id, source_key, asset_id, account_ref, txn_date, units, source_kind, txn_type, amount, match_key")
       .eq("user_id", userId)
       .in("asset_id", [...keyById.keys()])
       .order("id")
@@ -35,6 +35,7 @@ export async function fetchExistingLedger(userId: string, identityKeys: string[]
         source_kind: row.source_kind,
         txn_type: row.txn_type,
         amount: row.amount === null ? null : Number(row.amount).toFixed(8),
+        match_key: row.match_key ?? null,
       });
     }
     if (!data || data.length < PAGE) break;
@@ -193,4 +194,10 @@ export async function claimLease(name: string, ttlMs: number): Promise<boolean> 
     .select("source");
   if (error) throw new Error(`lease claim failed: ${error.message}`);
   return (data ?? []).length > 0;
+}
+
+/** Ends a lease early so the next caller need not wait out its time. */
+export async function releaseLease(name: string): Promise<void> {
+  const { error } = await supabase.from("price_source_status").update({ last_success_at: null }).eq("source", `lease:${name}`);
+  if (error) throw new Error(`lease release failed: ${error.message}`);
 }

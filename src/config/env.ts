@@ -72,6 +72,16 @@ export const env = {
   ),
   googleRefreshToken: process.env.GOOGLE_REFRESH_TOKEN,
   gmailLabelName: optionalEnv("GMAIL_LABEL_NAME", "Inbound-Wallet"),
+  // Broker mail (contract notes, INDmoney orders and dividends) carries its own
+  // label so it never reaches the bank-alert parser.
+  gmailInvestmentsLabelName: optionalEnv("GMAIL_INVESTMENTS_LABEL_NAME", "Inbound-Investments"),
+  // The owner's PAN: the password on Groww contract notes. Never logged or stored.
+  growwPdfPassword: optionalEnv("GROWW_PDF_PASSWORD", ""),
+  // Other addresses of the owner that brokers may write to, comma-separated.
+  brokerOwnerAddresses: optionalEnv("BROKER_OWNER_ADDRESSES", "")
+    .split(",")
+    .map((a) => a.trim())
+    .filter(Boolean),
   alphaVantageApiKey: optionalEnv("ALPHAVANTAGE_API_KEY", ""),
   gcpPubsubTopic: process.env.GCP_PUBSUB_TOPIC, // projects/<PROJECT_ID>/topics/<TOPIC>
   // Single-user mode: api_key of the user this Gmail watch is associated with.

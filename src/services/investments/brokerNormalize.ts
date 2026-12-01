@@ -101,7 +101,7 @@ export function splitIndmoneyTicker(raw: string): { exchange: string; symbol: st
   return { exchange: m[1] ?? "US", symbol: m[2] };
 }
 
-function usAsset(exchange: string, symbol: string, name?: string): NormalizedAsset {
+export function usAsset(exchange: string, symbol: string, name?: string): NormalizedAsset {
   return {
     identity_key: `ticker:${exchange}:${symbol}`,
     asset_class: "us_stock",
@@ -414,4 +414,83 @@ export function normalizeIndmoneyHoldings(rows: Cell[][]): BrokerNormalized {
     closing_units: o.units,
   }));
   return finish("indmoney_holdings", account, asOf, asOf, assets, [], observations, schemes, refusals);
+}
+
+const DAY_MS = 86_400_000;
+const EMAIL_MATCH_UNITS = 1_000_000n;
+const COMMISSION = "|commission";
+
+interface StoredForAdoption {
+  source_key: string;
+  identity_key: string;
+  txn_date: string;
+  txn_type?: string;
+  units: string | null;
+  source_kind?: string;
+  match_key?: string | null;
+}
+
+const microUnits = (v: string) => {
+  const r = roundDecimal(v, 6)!;
+  const [w, f = ""] = r.replace("-", "").split(".");
+  const n = BigInt(w) * EMAIL_MATCH_UNITS + BigInt(f.padEnd(6, "0"));
+  return r.startsWith("-") ? -n : n;
+};
+
+/**
+ * Emailed INDmoney trades carry a match_key unique to their email, so before
+ * the trades report is committed each of its trades is paired with at most
+ * one stored email row (same asset and side, a day either side, shares
+ * within 1e-6, nearest first) and takes that row's key. The commit then
+ * replaces the email row instead of adding a second copy. Pairing is one to
+ * one, so two identical buys on a day stay two trades. Where the email
+ * inferred a commission and the report has none, a zero fee row is added so
+ * the email's commission is replaced too.
+ */
+export function adoptEmailMatchKeys(transactions: NormalizedTransaction[], stored: StoredForAdoption[]): NormalizedTransaction[] {
+  const emails = stored.filter((r) => r.source_kind === "indmoney_email" && r.match_key && (r.txn_type === "buy" || r.txn_type === "sell"));
+  const emailFees = new Set(stored.filter((r) => r.source_kind === "indmoney_email" && r.txn_type === "fee" && r.match_key).map((r) => r.match_key!));
+  const days = (a: string, b: string) => Math.abs(Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / DAY_MS;
+  const gap = (a: string, b: string) => {
+    const d = microUnits(a) - microUnits(b);
+    return d < 0n ? -d : d;
+  };
+  const used = new Set<string>();
+  const rekeyed = new Map<string, string>();
+
+  const out = transactions.map((t) => {
+    if ((t.txn_type !== "buy" && t.txn_type !== "sell") || !t.units || !t.match_key) return t;
+    const hit = emails
+      .filter((e) => !used.has(e.source_key) && e.identity_key === t.identity_key && e.txn_type === t.txn_type && e.units
+        && days(e.txn_date, t.txn_date) <= 1 && gap(e.units, t.units!) <= 1n)
+      .sort((a, b) => days(a.txn_date, t.txn_date) - days(b.txn_date, t.txn_date)
+        || Number(gap(a.units!, t.units!) - gap(b.units!, t.units!)) || a.source_key.localeCompare(b.source_key))[0];
+    if (!hit) return t;
+    used.add(hit.source_key);
+    rekeyed.set(t.source_key, hit.match_key!);
+    return { ...t, match_key: hit.match_key! };
+  });
+
+  const withFees = out.map((t) => {
+    if (t.txn_type !== "fee" || !t.source_key.endsWith(COMMISSION)) return t;
+    const key = rekeyed.get(t.source_key.slice(0, -COMMISSION.length));
+    return key ? { ...t, match_key: `${key}${COMMISSION}` } : t;
+  });
+  const fees = new Set(withFees.filter((t) => t.txn_type === "fee").map((t) => t.source_key));
+  for (const [tradeKey, key] of rekeyed) {
+    if (fees.has(`${tradeKey}${COMMISSION}`) || !emailFees.has(`${key}${COMMISSION}`)) continue;
+    const trade = withFees.find((t) => t.source_key === tradeKey)!;
+    withFees.push({
+      ...trade,
+      txn_type: "fee",
+      raw_type: "COMMISSION",
+      units: null,
+      price: null,
+      amount: "0",
+      amount_inr: "0",
+      source_key: `${tradeKey}${COMMISSION}`,
+      match_key: `${key}${COMMISSION}`,
+    });
+  }
+  return withFees;
 }
