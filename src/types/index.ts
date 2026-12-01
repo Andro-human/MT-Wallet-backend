@@ -50,7 +50,12 @@ export interface ParsedTransactionResult {
   ai_model?: string;
   reason?: string;
   transaction?: {
+    /** As parsed, in `currency`. */
     amount: number;
+    /** Set when the message was not in rupees. Absent on details written before 2026-12-01. */
+    currency?: string;
+    /** The rupee amount stored on the transaction; set with `currency`. */
+    amount_inr?: number;
     direction: "credit" | "debit";
     merchant: string | null;
     category: string | null;
