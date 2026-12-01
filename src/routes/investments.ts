@@ -7,6 +7,7 @@ import { commitStatementImport, fetchExistingLedger } from "../services/investme
 import { refreshMutualFundNavs } from "../services/investments/navRefresh.js";
 import { usdInrLookup } from "../services/investments/fx.js";
 import { refreshAlphaPrices, refreshNsePrices } from "../services/investments/stockPrices.js";
+import { refreshCryptoPrices } from "../services/investments/cryptoPrices.js";
 import {
   brokerMailOwnerId,
   runBrokerMailPickup,
@@ -67,6 +68,7 @@ function importHandler(commit: boolean) {
         refreshMutualFundNavs().catch(report("NAV refresh"));
         refreshNsePrices().catch(report("NSE price refresh"));
         refreshAlphaPrices().catch(report("Alpha Vantage refresh"));
+        refreshCryptoPrices(undefined, true).catch(report("CoinDCX price refresh"));
       }
     } catch {
       console.error(`[investments] import ${commit ? "commit" : "preview"} failed`);

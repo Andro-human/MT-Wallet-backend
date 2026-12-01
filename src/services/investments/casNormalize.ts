@@ -33,7 +33,7 @@ export interface Refusal {
   message: string;
 }
 
-export type AssetClass = "mutual_fund" | "in_stock" | "us_stock" | "epf";
+export type AssetClass = "mutual_fund" | "in_stock" | "us_stock" | "epf" | "crypto";
 export type Currency = "INR" | "USD";
 export type SourceKind =
   | "cas_detailed"
@@ -43,7 +43,8 @@ export type SourceKind =
   | "indmoney_holdings"
   | "groww_contract_note"
   | "indmoney_email"
-  | "epf_passbook";
+  | "epf_passbook"
+  | "coindcx_trades";
 
 export interface NormalizedAsset {
   identity_key: string;

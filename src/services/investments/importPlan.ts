@@ -1,5 +1,5 @@
 import type { NormalizedImport, Refusal, SchemeSummary } from "./casNormalize.js";
-import { fromScaled, toScaled, UNIT_TOLERANCE, withinTolerance } from "./units.js";
+import { CRYPTO_UNIT_TOLERANCE, fromScaled, toScaled, UNIT_TOLERANCE, withinTolerance } from "./units.js";
 
 export interface ExistingLedgerRow {
   source_key: string;
@@ -88,10 +88,11 @@ export function buildImportPlan(
 
   const refusals: Refusal[] = [];
   const notes: Refusal[] = [];
+  const classOf = new Map(normalized.assets.map((asset) => [asset.identity_key, asset.asset_class]));
   const funds = schemes.map((scheme) => {
     const key = holdingKey(scheme.identity_key, scheme.account_ref);
     const derivedUnits = derived.get(key) ?? 0n;
-    const short = derivedUnits < -UNIT_TOLERANCE;
+    const short = derivedUnits < -(classOf.get(scheme.identity_key) === "crypto" ? CRYPTO_UNIT_TOLERANCE : UNIT_TOLERANCE);
     if (short) {
       notes.push({
         code: "incomplete_history",

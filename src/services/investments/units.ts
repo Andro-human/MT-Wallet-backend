@@ -3,6 +3,8 @@ const FACTOR = 10n ** BigInt(SCALE);
 const DECIMAL_RE = /^(-?)(\d+)(?:\.(\d+))?$/;
 
 export const UNIT_TOLERANCE = FACTOR / 1000n;
+/** 0.001 BTC is worth thousands of rupees; 0.000001 absorbs CoinDCX's sub-8-decimal instant quantities rounded per trade. */
+export const CRYPTO_UNIT_TOLERANCE = FACTOR / 1_000_000n;
 
 export function toScaled(value: string | number): bigint {
   const text = typeof value === "number" ? value.toFixed(SCALE) : value.trim().replace(/,/g, "");

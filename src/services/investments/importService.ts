@@ -10,7 +10,8 @@ import {
   adoptEmailMatchKeys,
   type FxLookup,
 } from "./brokerNormalize.js";
-import { readFirstSheet, type Cell } from "./xlsx.js";
+import { readWorkbook, type Cell, type Workbook } from "./xlsx.js";
+import { isCoinDcxReport, normalizeCoinDcx } from "./coindcx.js";
 import { checkAgainstStoredPassbook, isEpfPassbook, normalizeEpfPassbook } from "./epfPassbook.js";
 import { checkAgainstStoredGroww, completeBseOrderKeys, isContractNote, normalizeContractNote, readPdfItems, type PdfItem } from "./contractNote.js";
 
@@ -23,6 +24,7 @@ export interface ImportDeps {
   ) => Promise<{ import_id: string; added: number; skipped: number; upgraded?: number }>;
   fx: FxLookup;
   readSheet?: (bytes: Uint8Array) => Cell[][];
+  readWorkbook?: (bytes: Uint8Array) => Workbook;
   readPdf?: (bytes: Uint8Array, password: string) => Promise<PdfItem[]>;
   /** yyyy-MM-dd in India. */
   today?: () => string;
@@ -114,13 +116,21 @@ async function normalizeFile(
   }
 
   if (isZip(bytes)) {
-    let rows: Cell[][];
+    let workbook: Workbook;
     try {
-      rows = (deps.readSheet ?? readFirstSheet)(bytes);
+      workbook = deps.readWorkbook
+        ? deps.readWorkbook(bytes)
+        : deps.readSheet
+          ? { sheets: [{ name: "", rows: deps.readSheet(bytes) }], date1904: false }
+          : readWorkbook(bytes);
     } catch {
       return failure("unreadable", "This spreadsheet could not be read.");
     }
+    const rows: Cell[][] = workbook.sheets[0].rows;
     try {
+      if (isCoinDcxReport(workbook)) {
+        return { ...normalizeCoinDcx(workbook, (deps.today ?? indiaToday)()), listRefusals: true };
+      }
       switch (detectBrokerFile(rows)) {
         case "groww_orders":
           return { ...normalizeGrowwOrders(rows), listRefusals: true };
@@ -137,7 +147,7 @@ async function normalizeFile(
         default:
           return failure(
             "unsupported",
-            "This spreadsheet is not a Groww stock order history or holdings statement, or an INDmoney trades or holdings report.",
+            "This spreadsheet is not a Groww stock order history or holdings statement, an INDmoney trades or holdings report, or a CoinDCX trade report.",
           );
       }
     } catch {
