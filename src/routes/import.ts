@@ -65,7 +65,7 @@ function parseAccount(account: string): {
     };
   }
 
-  // "Kotak  3760", "PNB  1586" (UPI/bank account)
+  // "HDFC  1111", "SBI  2222" (UPI/bank account)
   const bankMatch = acc.match(/^(\w+)\s+(\d{4})$/);
   if (bankMatch) {
     return {
