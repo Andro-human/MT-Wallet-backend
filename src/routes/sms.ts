@@ -124,6 +124,21 @@ export function resolveMerchantRules(
   };
 }
 
+/** The sync log's record of a parsed message. A foreign amount keeps its currency and the rupee amount stored. */
+export function parsedSummaryOf(
+  txn: { amount: number; direction: "credit" | "debit"; merchant?: string | null; category_slug?: string | null },
+  originalCurrency: string | null,
+  amountINR: number,
+): NonNullable<ParsedTransactionResult["transaction"]> {
+  return {
+    amount: txn.amount,
+    ...(originalCurrency ? { currency: originalCurrency, amount_inr: amountINR } : {}),
+    direction: txn.direction,
+    merchant: nullifyStringy(txn.merchant ?? null),
+    category: nullifyStringy(txn.category_slug ?? null),
+  };
+}
+
 const router = Router();
 
 function sanitizeErrorForStorage(error: unknown): string {
@@ -479,12 +494,11 @@ async function processMessagesInBackgroundUnlocked(
         needs_review: user.enable_review_mode ?? true,
       };
 
-      const parsedSummary = {
-        amount: txn.amount,
-        direction: txn.direction,
-        merchant: nullifyStringy(txn.merchant),
-        category: nullifyStringy(txn.category_slug),
-      };
+      const parsedSummary = parsedSummaryOf(
+        { amount: txn.amount, direction: txn.direction, merchant: txn.merchant, category_slug: txn.category_slug },
+        originalCurrency,
+        amountINR,
+      );
 
       // Layer 1: strong key (reference_id)
       if (transactionData.reference_id) {
@@ -614,7 +628,8 @@ async function processMessagesInBackgroundUnlocked(
       total_messages: normalizedMessages.length,
       transactions: details
         .filter(d => d.status === "inserted" && d.transaction)
-        .map(d => ({ amount: d.transaction!.amount, direction: d.transaction!.direction, merchant: d.transaction!.merchant })),
+        // The notification prints a rupee sign, so it gets the stored rupee amount.
+        .map(d => ({ amount: d.transaction!.amount_inr ?? d.transaction!.amount, direction: d.transaction!.direction, merchant: d.transaction!.merchant })),
     });
   } catch (error) {
     console.error(`${logPrefix} Background processing error:`, error);
