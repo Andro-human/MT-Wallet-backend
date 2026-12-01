@@ -81,7 +81,7 @@ const refuse = (code: string, message: string): BrokerNormalized => ({
   refusals: [{ code, message }],
 });
 
-function stockAsset(isin: string, name: string, ticker: string | null): NormalizedAsset {
+export function stockAsset(isin: string, name: string, ticker: string | null): NormalizedAsset {
   return {
     identity_key: `isin:${isin}`,
     asset_class: "in_stock",

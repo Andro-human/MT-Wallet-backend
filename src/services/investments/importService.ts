@@ -10,6 +10,7 @@ import {
   type FxLookup,
 } from "./brokerNormalize.js";
 import { readFirstSheet, type Cell } from "./xlsx.js";
+import { checkAgainstStoredGroww, isContractNote, normalizeContractNote, readPdfItems, type PdfItem } from "./contractNote.js";
 
 export interface ImportDeps {
   parse: (bytes: Uint8Array, password: string) => Promise<ParsedCas>;
@@ -20,6 +21,7 @@ export interface ImportDeps {
   ) => Promise<{ import_id: string; added: number; skipped: number; upgraded?: number }>;
   fx: FxLookup;
   readSheet?: (bytes: Uint8Array) => Cell[][];
+  readPdf?: (bytes: Uint8Array, password: string) => Promise<PdfItem[]>;
 }
 
 export type ImportResult =
@@ -33,6 +35,7 @@ export type ImportResult =
         funds: FundPreview[];
         new_count: number;
         existing_count: number;
+        upgrade_count: number;
         refusals: Refusal[];
         notes: Refusal[];
       };
@@ -54,6 +57,7 @@ type Normalized = {
   refusals: Refusal[];
   /** Row-level refusals of a workbook are listed; a statement PDF that cannot be imported is one error. */
   listRefusals?: boolean;
+  notes?: Refusal[];
 };
 
 async function normalizeFile(
@@ -62,6 +66,23 @@ async function normalizeFile(
   deps: ImportDeps,
 ): Promise<Normalized | ImportResult> {
   if (isPdf(bytes)) {
+    let items: PdfItem[] | null = null;
+    try {
+      items = await (deps.readPdf ?? readPdfItems)(bytes, password);
+    } catch (err) {
+      if (err instanceof BadPasswordError) return failure("bad_password", "That password did not open the file.");
+    }
+    if (items && isContractNote(items)) {
+      let note: ReturnType<typeof normalizeContractNote>;
+      try {
+        note = normalizeContractNote(items);
+      } catch {
+        return failure("unreadable", "This contract note has values that could not be read.");
+      }
+      if (!note.import) return failure(note.refusals[0].code, note.refusals[0].message);
+      return note;
+    }
+
     let parsed: ParsedCas;
     try {
       parsed = await deps.parse(bytes, password);
@@ -135,8 +156,12 @@ export async function runStatementImport(
   const existing = await deps.fetchExisting(input.userId, identityKeys);
   const plan = buildImportPlan(normalized.import, normalized.schemes, existing);
   const checkOnly = CHECK_ONLY_KINDS.has(normalized.import.source_kind);
-  const refusals = [...normalized.refusals, ...(checkOnly ? [] : plan.refusals)];
-  const notes = [...plan.notes, ...(checkOnly ? plan.refusals.map((r) => ({ ...r, code: "units_differ" })) : [])];
+  const refusals = [
+    ...normalized.refusals,
+    ...(checkOnly ? [] : plan.refusals),
+    ...checkAgainstStoredGroww(normalized.import, existing),
+  ];
+  const notes = [...(normalized.notes ?? []), ...plan.notes, ...(checkOnly ? plan.refusals.map((r) => ({ ...r, code: "units_differ" })) : [])];
 
   if (!input.commit) {
     return {
@@ -151,6 +176,7 @@ export async function runStatementImport(
         funds: plan.funds,
         new_count: plan.new_count,
         existing_count: plan.existing_count,
+        upgrade_count: plan.upgrade_count,
         refusals,
         notes,
       },
