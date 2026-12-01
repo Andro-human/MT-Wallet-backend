@@ -10,6 +10,7 @@ export const TransactionInsertSchema = z.object({
   account_last4: z.string().nullable(),
   bank_name: z.string().nullable(),
   reference_id: z.string().nullable(),
+  available_balance: z.number().nullable().optional(),
   raw_sms: z.string(),
   sms_id: z.number(),
   sms_sender: z.string(),
