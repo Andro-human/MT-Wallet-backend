@@ -408,14 +408,16 @@ async function processMessagesInBackgroundUnlocked(
       let amountINR = txn.amount;
       let originalAmount: number | null = null;
       let originalCurrency: string | null = null;
+      let rateMissing = false;
 
       if (isForeignCurrency(currency)) {
         const conversion = await convertToINR(txn.amount, currency);
         amountINR = conversion.amountINR;
         originalAmount = txn.amount;
         originalCurrency = currency.toUpperCase();
+        rateMissing = conversion.estimated;
         console.log(
-          `${logPrefix} Converted ${originalCurrency} ${originalAmount} → ₹${amountINR} (rate: ${conversion.rate})`
+          `${logPrefix} Converted ${originalCurrency} ${originalAmount} → ₹${amountINR} (rate: ${conversion.rate}, ${conversion.source})`
         );
       }
 
@@ -491,7 +493,7 @@ async function processMessagesInBackgroundUnlocked(
         original_currency: originalCurrency,
         is_expense,
         is_income,
-        needs_review: user.enable_review_mode ?? true,
+        needs_review: rateMissing || (user.enable_review_mode ?? true),
       };
 
       const parsedSummary = parsedSummaryOf(
