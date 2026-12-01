@@ -1,5 +1,5 @@
 import { Router, type Request, type Response } from "express";
-import { getUserByApiKey } from "../services/supabase.js";
+import { requireApiKey } from "./apiKeyAuth.js";
 import {
   buildDiscoveryPayload,
   storeProposals,
@@ -8,20 +8,7 @@ import {
 
 const router = Router();
 
-async function authenticate(req: Request, res: Response): Promise<{ id: string } | null> {
-  const raw = req.headers["x-api-key"] ?? req.query.api_key;
-  const apiKey = Array.isArray(raw) ? raw[0] : raw;
-  if (!apiKey || typeof apiKey !== "string") {
-    res.status(401).json({ success: false, error: "Missing x-api-key header or api_key query param" });
-    return null;
-  }
-  const user = await getUserByApiKey(apiKey);
-  if (!user) {
-    res.status(401).json({ success: false, error: "Invalid API key" });
-    return null;
-  }
-  return user as { id: string };
-}
+const authenticate = (req: Request, res: Response) => requireApiKey(req, res, { allowQueryKey: true });
 
 const windowParam = (v: unknown) =>
   typeof v === "string" && /^\d+$/.test(v) ? Number(v) : 24;
