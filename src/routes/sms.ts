@@ -31,6 +31,7 @@ import {
 import { nullifyStringy } from "../services/sanitize.js";
 import type { ParsedTransactionResult, SMSMessage, User } from "../types/index.js";
 import type { TransactionInsert } from "../schemas/transaction.js";
+import { balanceOf } from "../services/balance.js";
 import { env } from "../config/env.js";
 
 /** The subset of a merchant rule that decides whether it applies and what it sets. */
@@ -484,6 +485,7 @@ async function processMessagesInBackgroundUnlocked(
         account_last4: nullifyStringy(txn.account_last4),
         bank_name: nullifyStringy(txn.bank_name),
         reference_id: nullifyStringy(txn.reference_id),
+        available_balance: balanceOf(txn.available_balance),
         raw_sms: msg.body,
         sms_id: msg.id,
         sms_sender: msg.sender,

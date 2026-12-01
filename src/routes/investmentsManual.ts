@@ -53,7 +53,7 @@ export const supabaseManualStore: ManualStore = {
   },
   upsertObservation: async (row) => {
     const { error } = await supabase.from("asset_unit_observations").upsert(
-      { ...row, account_ref: "", units: null, source_kind: MANUAL_SOURCE },
+      { ...row, account_ref: "", units: null, source_kind: MANUAL_SOURCE, created_at: new Date().toISOString() },
       { onConflict: "user_id,asset_id,account_ref,as_of,source_kind" },
     );
     if (error) throw new Error(error.message);
