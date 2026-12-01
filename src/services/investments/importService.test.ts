@@ -6,6 +6,7 @@ import type { NormalizedImport } from "./casNormalize.js";
 import type { ExistingLedgerRow } from "./importPlan.js";
 import { syntheticCas } from "./__fixtures__/syntheticCas.js";
 import { syntheticContractNote } from "./__fixtures__/syntheticContractNote.js";
+import { passbookLines, syntheticPassbook, syntheticPassbookSpec, toItems } from "./__fixtures__/syntheticEpfPassbook.js";
 
 function fakeDeps(overrides: Partial<ImportDeps> = {}) {
   const stored: ExistingLedgerRow[] = [];
@@ -204,4 +205,29 @@ test("a contract note that cannot be imported is one fixed error", async () => {
 test("a wrong password reported by the PDF reader is a bad password", async () => {
   const result = await runStatementImport(input(false), fakeDeps({ readPdf: async () => { throw new BadPasswordError("x"); } }).deps);
   assert.equal("code" in result.body && result.body.code, "bad_password");
+});
+
+test("an EPF passbook PDF is routed to its own parser and commits its rows and balance", async () => {
+  const { deps, commits } = fakeDeps({
+    readPdf: async () => syntheticPassbook(),
+    parse: async () => { throw new Error("a passbook never reaches the CAS parser"); },
+  });
+  const preview = await runStatementImport(input(false), deps);
+  assert.equal(preview.status, 200);
+  assert.ok("funds" in preview.body);
+  assert.equal(preview.body.statement.kind, "epf_passbook");
+  assert.deepEqual(preview.body.refusals, []);
+  assert.equal(preview.body.new_count, 17);
+  const commit = await runStatementImport(input(true), deps);
+  assert.equal(commit.status, 200);
+  assert.equal(commits[0].assets[0].asset_class, "epf");
+  assert.equal(commits[0].observations[0].units, null);
+});
+
+test("an EPF passbook that does not add up is one fixed error naming the failed check", async () => {
+  const spec = syntheticPassbookSpec();
+  spec.headerBalances = [1, 2, 3];
+  const result = await runStatementImport(input(false), fakeDeps({ readPdf: async () => toItems(passbookLines(spec)) }).deps);
+  assert.equal(result.status, 400);
+  assert.equal("code" in result.body && result.body.code, "checks_failed");
 });

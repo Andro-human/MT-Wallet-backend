@@ -11,6 +11,7 @@ import {
   type FxLookup,
 } from "./brokerNormalize.js";
 import { readFirstSheet, type Cell } from "./xlsx.js";
+import { isEpfPassbook, normalizeEpfPassbook } from "./epfPassbook.js";
 import { checkAgainstStoredGroww, completeBseOrderKeys, isContractNote, normalizeContractNote, readPdfItems, type PdfItem } from "./contractNote.js";
 
 export interface ImportDeps {
@@ -82,6 +83,16 @@ async function normalizeFile(
       }
       if (!note.import) return failure(note.refusals[0].code, note.refusals[0].message);
       return note;
+    }
+    if (items && isEpfPassbook(items)) {
+      let epf: ReturnType<typeof normalizeEpfPassbook>;
+      try {
+        epf = normalizeEpfPassbook(items);
+      } catch {
+        return failure("unreadable", "This EPF passbook has values that could not be read.");
+      }
+      if (!epf.import) return failure(epf.refusals[0].code, epf.refusals[0].message);
+      return epf;
     }
 
     let parsed: ParsedCas;
