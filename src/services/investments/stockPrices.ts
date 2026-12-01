@@ -118,18 +118,28 @@ export async function refreshNsePrices(deps: NseDeps = nseDefaults): Promise<{ f
 
 /** Free tier allows 25 calls a day; a margin is kept for manual checks. */
 const ALPHA_DAILY_CALLS = 20;
+/** The free tier also refuses bursts: calls one second apart were refused on the 4th. */
+const ALPHA_CALL_SPACING_MS = 13_000;
+/** Longer than a full run (20 calls x spacing), so a second instance cannot overlap. */
+const ALPHA_LEASE_MS = 10 * 60 * 1000;
+const DAILY_LIMIT_ERROR = "daily limit";
 /** US and London both close by 21:00 UTC; after 22:00 the day's close is in. */
 const ALPHA_AFTER_UTC_HOUR = 22;
 
 export type AlphaResult =
   | { kind: "prices"; rows: { date: string; close: string }[] }
-  | { kind: "limited" }
+  | { kind: "limited"; daily: boolean }
   | { kind: "error"; message: string };
 
-/** Alpha Vantage reports its rate limit as HTTP 200 with an Information or Note body. */
+/**
+ * Alpha Vantage reports limits as HTTP 200 with an Information or Note body.
+ * Only a reply naming the daily cap ends the day; anything else (a burst
+ * refusal) ends this run and the next tick tries again.
+ */
 export function parseAlphaDaily(body: unknown): AlphaResult {
   const json = (body ?? {}) as Record<string, unknown>;
-  if (typeof json.Information === "string" || typeof json.Note === "string") return { kind: "limited" };
+  const notice = typeof json.Information === "string" ? json.Information : typeof json.Note === "string" ? json.Note : null;
+  if (notice !== null) return { kind: "limited", daily: /per day|daily/i.test(notice) };
   if (typeof json["Error Message"] === "string") return { kind: "error", message: "symbol not recognised" };
   const series = json["Time Series (Daily)"] as Record<string, Record<string, string>> | undefined;
   if (!series || typeof series !== "object") return { kind: "error", message: "no time series in response" };
@@ -157,6 +167,8 @@ export interface AlphaDeps {
   upsertPrices: typeof store.upsertPrices;
   recordResult: typeof store.recordSourceResult;
   hasKey: () => boolean;
+  claimLease: typeof store.claimLease;
+  sleep: (ms: number) => Promise<void>;
   now: () => Date;
 }
 
@@ -168,6 +180,8 @@ const alphaDefaults: AlphaDeps = {
   upsertPrices: store.upsertPrices,
   recordResult: store.recordSourceResult,
   hasKey: () => env.alphaVantageApiKey !== "",
+  claimLease: store.claimLease,
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now: () => new Date(),
 };
 
@@ -187,22 +201,28 @@ export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promi
   const statuses = await deps.statuses("alphavantage");
   const triedToday = (s: store.SourceStatus) =>
     (s.lastSuccess && isoDay(s.lastSuccess) === today) || (s.lastError && isoDay(s.lastError) === today);
-  const limitedToday = statuses.some((s) => s.source === "alphavantage" && s.lastError && isoDay(s.lastError) === today);
+  const limitedToday = statuses.some(
+    (s) => s.source === "alphavantage" && s.lastError && isoDay(s.lastError) === today && s.lastErrorMessage === DAILY_LIMIT_ERROR,
+  );
   let budget = ALPHA_DAILY_CALLS - statuses.filter((s) => s.source !== "alphavantage" && triedToday(s)).length;
   if (limitedToday || budget <= 0) return { calls: 0, priced: 0 };
 
   const priced = await deps.assetIdsWithAnyPrice(assets.map((a) => a.id));
   const afterClose = now.getUTCHours() >= ALPHA_AFTER_UTC_HOUR;
+  const due = assets.filter((asset) => {
+    const status = statuses.find((s) => s.source === `alphavantage:${alphaSymbol(asset.ticker!, asset.exchange)}`);
+    return !(status && triedToday(status)) && (afterClose || !priced.has(asset.id));
+  });
+  if (due.length === 0 || !(await deps.claimLease("alphavantage", ALPHA_LEASE_MS))) return { calls: 0, priced: 0 };
+
   let calls = 0;
   let pricedCount = 0;
-  for (const asset of assets) {
+  for (const asset of due) {
     const symbol = alphaSymbol(asset.ticker!, asset.exchange);
     const key = `alphavantage:${symbol}`;
-    const status = statuses.find((s) => s.source === key);
-    if (status && triedToday(status)) continue;
-    if (!afterClose && priced.has(asset.id)) continue;
     if (budget <= 0) break;
 
+    if (calls > 0) await deps.sleep(ALPHA_CALL_SPACING_MS);
     budget -= 1;
     calls += 1;
     let result: AlphaResult;
@@ -212,7 +232,7 @@ export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promi
       result = { kind: "error", message: (err as Error).message };
     }
     if (result.kind === "limited") {
-      await deps.recordResult("alphavantage", "rate limited");
+      await deps.recordResult("alphavantage", result.daily ? DAILY_LIMIT_ERROR : "burst limit");
       break;
     }
     if (result.kind === "error") {

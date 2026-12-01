@@ -150,18 +150,44 @@ export interface SourceStatus {
   source: string;
   lastSuccess: Date | null;
   lastError: Date | null;
+  lastErrorMessage?: string | null;
 }
 
 /** Status rows whose source equals `source` or starts with `${source}:`. */
 export async function getSourceStatuses(source: string): Promise<SourceStatus[]> {
   const { data, error } = await supabase
     .from("price_source_status")
-    .select("source, last_success_at, last_error_at")
+    .select("source, last_success_at, last_error_at, last_error")
     .or(`source.eq.${source},source.like.${source}:*`);
   if (error) throw new Error(`price source status lookup failed: ${error.message}`);
-  return (data ?? []).map((row: { source: string; last_success_at: string | null; last_error_at: string | null }) => ({
-    source: row.source,
-    lastSuccess: row.last_success_at ? new Date(row.last_success_at) : null,
-    lastError: row.last_error_at ? new Date(row.last_error_at) : null,
-  }));
+  return (data ?? []).map(
+    (row: { source: string; last_success_at: string | null; last_error_at: string | null; last_error: string | null }) => ({
+      source: row.source,
+      lastSuccess: row.last_success_at ? new Date(row.last_success_at) : null,
+      lastError: row.last_error_at ? new Date(row.last_error_at) : null,
+      lastErrorMessage: row.last_error,
+    }),
+  );
+}
+
+/**
+ * A lease shared by every backend instance (the app runs in two regions).
+ * The conditional UPDATE is atomic: of two instances racing, Postgres lets
+ * only one see an expired lease, so only one runs the job.
+ */
+export async function claimLease(name: string, ttlMs: number): Promise<boolean> {
+  const source = `lease:${name}`;
+  const now = new Date();
+  const { error: insertError } = await supabase
+    .from("price_source_status")
+    .upsert({ source }, { onConflict: "source", ignoreDuplicates: true });
+  if (insertError) throw new Error(`lease insert failed: ${insertError.message}`);
+  const { data, error } = await supabase
+    .from("price_source_status")
+    .update({ last_success_at: now.toISOString() })
+    .eq("source", source)
+    .or(`last_success_at.is.null,last_success_at.lt.${new Date(now.getTime() - ttlMs).toISOString()}`)
+    .select("source");
+  if (error) throw new Error(`lease claim failed: ${error.message}`);
+  return (data ?? []).length > 0;
 }
