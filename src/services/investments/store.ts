@@ -83,6 +83,16 @@ export async function assetIdsWithAnyPrice(assetIds: string[]): Promise<Set<stri
   return new Set((data ?? []).map((row) => row.asset_id as string));
 }
 
+export async function latestPrices(assetIds: string[]): Promise<Map<string, { price_date: string; source: string }>> {
+  if (assetIds.length === 0) return new Map();
+  const { data, error } = await supabase
+    .from("asset_latest_prices")
+    .select("asset_id, price_date, source")
+    .in("asset_id", assetIds);
+  if (error) throw new Error(`latest price lookup failed: ${error.message}`);
+  return new Map((data ?? []).map((row) => [row.asset_id as string, { price_date: row.price_date as string, source: row.source as string }]));
+}
+
 export async function upsertPrices(
   rows: { asset_id: string; price_date: string; price: string; source: string; currency?: string }[],
 ): Promise<void> {
@@ -140,12 +150,13 @@ export interface PricedAsset {
   isin: string | null;
   ticker: string | null;
   exchange: string | null;
+  currency: string | null;
 }
 
 export async function listAssetsByPriceSource(priceSource: string): Promise<PricedAsset[]> {
   const { data, error } = await supabase
     .from("assets")
-    .select("id, isin, ticker, exchange")
+    .select("id, isin, ticker, exchange, currency")
     .eq("price_source", priceSource);
   if (error) throw new Error(`asset lookup failed: ${error.message}`);
   return (data ?? []) as PricedAsset[];
