@@ -54,8 +54,13 @@ const INT_RE = /^-?\d+$/;
 const ISIN_RE = /^IN[A-Z0-9]{10}$/;
 const DATE_RE = /^(\d{2})-(\d{2})-(\d{4})$/;
 const TIME_RE = /^\d{2}:\d{2}:\d{2}$/;
-/** Exchange order numbers: NSE prints 16 digits, BSE 19 (the last 3 wrap onto the next line). */
-const ORDER_DIGITS: Record<string, number> = { NSE: 16, BSE: 19 };
+/**
+ * Exchange order numbers: NSE prints 16 digits, BSE 19 (the last 3 wrap onto
+ * the next line). Notes from 2023 to early 2025 cut BSE numbers to their
+ * first 16 digits with no wrap; those are completed from the stored order
+ * history by completeBseOrderKeys, or the note is refused.
+ */
+const ORDER_DIGITS: Record<string, number[]> = { NSE: [16], BSE: [16, 19] };
 
 const center = (item: PdfItem) => item.x + item.width / 2;
 const paise = (text: string) => scaledAt(text, 2);
@@ -209,7 +214,7 @@ function readChargesTable(lines: Line[]): ChargesTable | BrokerNormalized {
 }
 
 interface DpCharges {
-  rows: { label: string; total: bigint }[];
+  rows: { label: string; charge: bigint; total: bigint }[];
 }
 
 function readDpInvoice(lines: Line[], tradeDate: string): DpCharges | BrokerNormalized | null {
@@ -231,12 +236,14 @@ function readDpInvoice(lines: Line[], tradeDate: string): DpCharges | BrokerNorm
     if (dateAt < 0) continue;
     const description = s.slice(dateAt + 1, -3).join(" ");
     const [charge, gst, total] = s.slice(-3);
-    if (!/ DP Charges$/.test(description) || ![charge, gst, total].every((v) => v !== undefined && NUM_RE.test(v))) {
+    // "CDSL DP Charges" and "Groww DP Charges" since 2026; one "DP Charges" line before.
+    const label = /^(?:(.+) )?DP Charges$/.exec(description);
+    if (!label || ![charge, gst, total].every((v) => v !== undefined && NUM_RE.test(v))) {
       return layout("DP invoice row");
     }
     if (isoDate(s[dateAt]) !== tradeDate) return check("a DP charge is dated another day");
     if (paise(charge) + paise(gst) !== paise(total)) return check("a DP charge plus its GST does not equal its total");
-    rows.push({ label: description.replace(/ DP Charges$/, ""), total: paise(total) });
+    rows.push({ label: label[1] ?? "DP", charge: paise(charge), total: paise(total) });
   }
   return layout("DP invoice has no total");
 }
@@ -417,7 +424,7 @@ export function normalizeContractNote(items: PdfItem[]): BrokerNormalized & { no
     if (scaledAt(f.price, 4) * absBig(f.qty) !== absBig(f.netTotal) * 100n) {
       return check("a fill's quantity times price does not equal its amount");
     }
-    if (f.orderNo.length !== ORDER_DIGITS[f.exchange]) return check(`an ${f.exchange} order number has ${f.orderNo.length} digits`);
+    if (!ORDER_DIGITS[f.exchange].includes(f.orderNo.length)) return check(`an ${f.exchange} order number has ${f.orderNo.length} digits`);
   }
 
   if (equityNetTotal === null) return layout("annexure has no net total");
@@ -490,8 +497,13 @@ export function normalizeContractNote(items: PdfItem[]): BrokerNormalized & { no
     if (row.total === 0n) continue;
     const n = BigInt(delivered.length);
     if (n === 0n) return check("DP charges with no shares delivered");
-    if (row.total % n !== 0n) return check(`the ${row.label} DP charges do not split evenly across the ${n} stocks sold`);
-    for (const isin of delivered) dpParts.set(isin, [...(dpParts.get(isin) ?? []), { label: row.label, amount: row.total / n }]);
+    // The depository charges a flat fee per stock delivered; GST is worked out
+    // on the line's total, so only the charge before GST divides evenly.
+    if (row.charge % n !== 0n) {
+      return check(`the ${row.label === "DP" ? "" : `${row.label} `}DP charge does not split evenly across the ${n} stocks sold`);
+    }
+    const shares = splitPaise(row.total, delivered.map((isin) => [isin, 1n] as [string, bigint]));
+    for (const isin of delivered) dpParts.set(isin, [...(dpParts.get(isin) ?? []), { label: row.label, amount: shares.get(isin) ?? 0n }]);
   }
 
   const assets = new Map<string, NormalizedAsset>();
@@ -584,7 +596,9 @@ export function normalizeContractNote(items: PdfItem[]): BrokerNormalized & { no
 
 const GROWW_TRADE_KINDS = new Set(["groww_orders", "groww_contract_note"]);
 const EXCHANGE_KEY_RE = /^groww\|(NSE|BSE)\|\d+(?:\|\d+)?$/;
-const MAX_UPGRADE_SHIFT = toScaled("1");
+const MIN_UPGRADE_SHIFT = toScaled("1");
+/** The order history stores average price x quantity with the price rounded, at worst to the rupee. */
+const UPGRADE_SHIFT_PER_SHARE = toScaled("0.5");
 
 /**
  * The export and the contract note describe the same orders under the same
@@ -633,7 +647,9 @@ export function checkAgainstStoredGroww(normalized: NormalizedImport, existing: 
     if (!s) continue;
     const unitsDiffer = s.units === null || t.units === null || toScaled(s.units) !== toScaled(t.units);
     const shift = s.amount == null || t.amount === null ? null : toScaled(s.amount) - toScaled(t.amount);
-    if (unitsDiffer || shift === null || (shift < 0n ? -shift : shift) >= MAX_UPGRADE_SHIFT) {
+    const shares = t.units === null ? 0n : (toScaled(t.units) < 0n ? -toScaled(t.units) : toScaled(t.units)) / toScaled("1");
+    const allowed = shares * UPGRADE_SHIFT_PER_SHARE > MIN_UPGRADE_SHIFT ? shares * UPGRADE_SHIFT_PER_SHARE : MIN_UPGRADE_SHIFT;
+    if (unitsDiffer || shift === null || (shift < 0n ? -shift : shift) > allowed) {
       refusals.push({
         code: "upgrade_mismatch",
         message: `Order ${t.source_key.split("|")[2]} differs from the copy already imported by more than rounding, so nothing was imported.`,
@@ -641,4 +657,36 @@ export function checkAgainstStoredGroww(normalized: NormalizedImport, existing: 
     }
   }
   return refusals;
+}
+
+const TRUNCATED_BSE_RE = /^groww\|BSE\|(\d{16})$/;
+
+/**
+ * A BSE order number printed as its first 16 digits is completed to the one
+ * stored order-history key that starts with them, on the same day for the
+ * same stock and side. With none or several, the note is refused: a short
+ * key would otherwise sit beside the real one and count the trade twice.
+ */
+export function completeBseOrderKeys(
+  normalized: NormalizedImport,
+  existing: ExistingLedgerRow[],
+): { transactions: NormalizedTransaction[]; refusals: Refusal[] } {
+  const refusals: Refusal[] = [];
+  const transactions = normalized.transactions.map((t) => {
+    const short = TRUNCATED_BSE_RE.exec(t.source_key)?.[1];
+    if (!short) return t;
+    const full = existing.filter(
+      (r) => r.identity_key === t.identity_key && r.txn_date === t.txn_date && r.txn_type === t.txn_type
+        && new RegExp(`^groww\\|BSE\\|${short}\\d{3}$`).test(r.source_key),
+    );
+    if (full.length !== 1) {
+      refusals.push({
+        code: "bse_order_truncated",
+        message: `A BSE order number on this note is cut short and ${full.length === 0 ? "no" : "more than one"} order in the imported Groww order history completes it. Import the order history first. Nothing was imported.`,
+      });
+      return t;
+    }
+    return { ...t, source_key: full[0].source_key };
+  });
+  return { transactions, refusals };
 }

@@ -11,7 +11,7 @@ import {
   type FxLookup,
 } from "./brokerNormalize.js";
 import { readFirstSheet, type Cell } from "./xlsx.js";
-import { checkAgainstStoredGroww, isContractNote, normalizeContractNote, readPdfItems, type PdfItem } from "./contractNote.js";
+import { checkAgainstStoredGroww, completeBseOrderKeys, isContractNote, normalizeContractNote, readPdfItems, type PdfItem } from "./contractNote.js";
 
 export interface ImportDeps {
   parse: (bytes: Uint8Array, password: string) => Promise<ParsedCas>;
@@ -157,6 +157,12 @@ export async function runStatementImport(
   const existing = await deps.fetchExisting(input.userId, identityKeys);
   if (normalized.import.source_kind === "indmoney_trades") {
     normalized.import.transactions = adoptEmailMatchKeys(normalized.import.transactions, existing);
+  }
+  const completed =
+    normalized.import.source_kind === "groww_contract_note" ? completeBseOrderKeys(normalized.import, existing) : null;
+  if (completed) {
+    if (completed.refusals.length > 0) return failure(completed.refusals[0].code, completed.refusals[0].message);
+    normalized.import.transactions = completed.transactions;
   }
   const plan = buildImportPlan(normalized.import, normalized.schemes, existing);
   const checkOnly = CHECK_ONLY_KINDS.has(normalized.import.source_kind);
