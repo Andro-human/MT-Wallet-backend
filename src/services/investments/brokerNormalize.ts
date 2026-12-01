@@ -94,7 +94,7 @@ export function stockAsset(isin: string, name: string, ticker: string | null): N
   };
 }
 
-/** "LSE~VWRA" -> LSE / VWRA; a bare symbol is US-listed. */
+/** "LSE~WRLD" -> LSE / WRLD; a bare symbol is US-listed. */
 export function splitIndmoneyTicker(raw: string): { exchange: string; symbol: string } | null {
   const m = /^(?:([A-Z]+)~)?([A-Z][A-Z0-9.]*)$/.exec(raw.trim().toUpperCase());
   if (!m) return null;

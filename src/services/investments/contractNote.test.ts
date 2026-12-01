@@ -28,7 +28,7 @@ test("each order becomes one sell row keyed like the export, with fills combined
   const trades = imp.transactions.filter((t) => t.txn_type === "sell");
   assert.deepEqual(trades.map((t) => [t.source_key, t.units, t.amount, t.price, t.description]), [
     ["groww|NSE|1300000000000001", "-10", "-1000", "100", "NSE"],
-    ["groww|BSE|1768180000000001123", "-5", "-1000", "200", "BSE"],
+    ["groww|BSE|1999990000000001123", "-5", "-1000", "200", "BSE"],
   ]);
   assert.equal(imp.source_kind, "groww_contract_note");
   assert.equal(imp.account_ref, "1234567890");
@@ -56,17 +56,17 @@ const exportBse = (key: string, over: Partial<ExistingLedgerRow> = {}): Existing
 });
 
 test("a BSE order number cut to 16 digits is completed from the one stored order it begins", () => {
-  assert.ok(shortNote().transactions.some((t) => t.source_key === "groww|BSE|1768180000000001"));
-  const r = completeBseOrderKeys(shortNote(), [exportBse("groww|BSE|1768180000000001123")]);
+  assert.ok(shortNote().transactions.some((t) => t.source_key === "groww|BSE|1999990000000001"));
+  const r = completeBseOrderKeys(shortNote(), [exportBse("groww|BSE|1999990000000001123")]);
   assert.deepEqual(r.refusals, []);
-  assert.ok(r.transactions.some((t) => t.source_key === "groww|BSE|1768180000000001123"));
+  assert.ok(r.transactions.some((t) => t.source_key === "groww|BSE|1999990000000001123"));
 });
 
 test("a cut BSE order number with no stored order, or several, refuses the note", () => {
   assert.equal(completeBseOrderKeys(shortNote(), [])[`refusals`][0].code, "bse_order_truncated");
-  const two = [exportBse("groww|BSE|1768180000000001123"), exportBse("groww|BSE|1768180000000001456")];
+  const two = [exportBse("groww|BSE|1999990000000001123"), exportBse("groww|BSE|1999990000000001456")];
   assert.equal(completeBseOrderKeys(shortNote(), two).refusals[0].code, "bse_order_truncated");
-  const otherDay = [exportBse("groww|BSE|1768180000000001123", { txn_date: "2026-01-13" })];
+  const otherDay = [exportBse("groww|BSE|1999990000000001123", { txn_date: "2026-01-13" })];
   assert.equal(completeBseOrderKeys(shortNote(), otherDay).refusals[0].code, "bse_order_truncated");
 });
 

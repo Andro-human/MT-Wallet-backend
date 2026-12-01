@@ -81,7 +81,7 @@ export function syntheticContractNote(o: ContractNoteOptions = {}): PdfItem[] {
   if (o.optionsOnly) {
     items.push(
       ...line(4, 1046, [[38, "FUTURE & OPTIONS", true]]),
-      ...fill(4, 1000, "1200000043492139", "NIFTY 24250 PE", "NSE", "B", "65", "53.15", "-3454.75"),
+      ...fill(4, 1000, "1200000012345678", "NIFTY 24250 PE", "NSE", "B", "65", "53.15", "-3454.75"),
       ...line(4, 960, [[46, "Net Total", true], [1520, "0.00"]]),
     );
     return items;
@@ -95,7 +95,7 @@ export function syntheticContractNote(o: ContractNoteOptions = {}): PdfItem[] {
     ...fill(5, 1030, "1300000000000001", "Example Steel Ltd", "NSE", side, `${sign}4`, "100.00", amt("400.00"), o.netRate),
     ...fill(5, 996, "1300000000000001", "Example Steel Ltd", "NSE", side, `${sign}6`, "100.00", amt("600.00")),
     ...line(5, 962, [[46, "Total", true], [642, "INE000A01011", true], [1090, `${sign}10`], [1520, amt(o.badTotal ? "1000.10" : "1000.00")]]),
-    ...fill(5, 900, "1768180000000001", "Example Etf Nifty", "BSE", side, `${sign}5`, "200.00", amt("1000.00")),
+    ...fill(5, 900, "1999990000000001", "Example Etf Nifty", "BSE", side, `${sign}5`, "200.00", amt("1000.00")),
     ...(o.wrap === false ? [] : line(5, 886, [[112, "123"]])),
     ...line(5, 850, [[46, "Total", true], [642, "INF000B01012", true], [1090, `${sign}5`], [1520, amt("1000.00")]]),
     ...line(5, 800, [[46, "Net Total", true], [1520, amt("2000.00")]]),

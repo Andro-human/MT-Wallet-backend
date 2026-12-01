@@ -4,8 +4,8 @@ import { parsedSummaryOf } from "./sms.js";
 
 test("a dollar message keeps its currency and the rupee amount stored", () => {
   assert.deepEqual(
-    parsedSummaryOf({ amount: 212.2, direction: "debit", merchant: "Nvidia", category_slug: "investment" }, "USD", 18050.37),
-    { amount: 212.2, currency: "USD", amount_inr: 18050.37, direction: "debit", merchant: "Nvidia", category: "investment" },
+    parsedSummaryOf({ amount: 150, direction: "debit", merchant: "Acme Corp", category_slug: "investment" }, "USD", 12750),
+    { amount: 150, currency: "USD", amount_inr: 12750, direction: "debit", merchant: "Acme Corp", category: "investment" },
   );
 });
 

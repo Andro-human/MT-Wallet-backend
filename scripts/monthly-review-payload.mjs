@@ -6,6 +6,7 @@
 // ordinals by meaning — it never computes a number.
 //
 // Usage: node --env-file=.env scripts/monthly-review-payload.mjs 2026-07 <out.json>
+// Needs MONTHLY_REVIEW_USER_ID, SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in the environment.
 import { createClient } from "@supabase/supabase-js";
 import { writeFileSync } from "node:fs";
 
@@ -16,7 +17,11 @@ if (!/^\d{4}-\d{2}$/.test(MONTH ?? "")) {
   process.exit(1);
 }
 
-const USER_ID = "b9a63ab5-008d-4afc-966f-bdff975862d5";
+const USER_ID = process.env.MONTHLY_REVIEW_USER_ID;
+if (!USER_ID) {
+  console.error("set MONTHLY_REVIEW_USER_ID (the Supabase user id) in .env");
+  process.exit(1);
+}
 const TZ = "Asia/Kolkata";
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);

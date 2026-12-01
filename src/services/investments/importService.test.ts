@@ -61,7 +61,7 @@ test("a wrong password and an unreadable file get fixed messages", async () => {
   assert.equal(bad.status, 400);
   assert.equal("code" in bad.body && bad.body.code, "bad_password");
 
-  const secret = "ANIMESH 1234567890 Rs 99,999.00";
+  const secret = "TEST PERSON 1234567890 Rs 99,999.00";
   const unreadable = await runStatementImport(input(false), fakeDeps({
     parse: async () => { throw new UnreadableStatementError(secret); },
   }).deps);
