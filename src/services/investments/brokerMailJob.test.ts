@@ -1,0 +1,272 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  contractNoteOutcome,
+  learnIdentity,
+  orderRows,
+  runBrokerMail,
+  type BrokerMailDeps,
+  type FetchedMail,
+  type QueuePatch,
+  type QueueRow,
+  type StoredIndmoneyRow,
+} from "./brokerMailJob.js";
+import { adoptEmailMatchKeys, type FxLookup } from "./brokerNormalize.js";
+import type { IndmoneyOrder } from "./brokerMail.js";
+import type { NormalizedImport, NormalizedTransaction } from "./casNormalize.js";
+
+const fx: FxLookup = async (dates) => new Map(dates.map((d) => [d, { rate: "90", rate_date: d }]));
+const nvda: IndmoneyOrder = { side: "BUY", name: "Nvidia", amount: "212.2", price: "155.71", shares: "1.358761", orderType: "Market" };
+const SENT = new Date("2026-11-16T19:39:04Z");
+const exportRow = (over: Partial<StoredIndmoneyRow> = {}): StoredIndmoneyRow => ({
+  identity_key: "ticker:US:NVDA",
+  txn_date: "2026-11-16",
+  txn_type: "buy",
+  units: "1.35876127",
+  source_kind: "indmoney_trades",
+  account_ref: "INDMONEY GLOBAL",
+  ...over,
+});
+
+test("contract note results map to final queue states; FX trouble is retried", () => {
+  assert.deepEqual(contractNoteOutcome({ status: 200, body: { success: true, import_id: "i1", added: 3, skipped: 0, upgraded: 2 } }), {
+    status: "imported", code: null, import_id: "i1",
+  });
+  assert.deepEqual(contractNoteOutcome({ status: 200, body: { success: true, import_id: "i2", added: 0, skipped: 5, upgraded: 0 } }), {
+    status: "skipped", code: "already_imported",
+  });
+  assert.equal(contractNoteOutcome({ status: 400, body: { success: false, code: "no_stock_trades", error: "" } }).status, "skipped");
+  assert.deepEqual(contractNoteOutcome({ status: 400, body: { success: false, code: "bad_password", error: "" } }), { status: "failed", code: "bad_password" });
+  assert.deepEqual(
+    contractNoteOutcome({ status: 422, body: { success: false, code: "refused", refusals: [{ code: "key_mismatch", message: "" }] } }),
+    { status: "failed", code: "key_mismatch" },
+  );
+  assert.throws(() => contractNoteOutcome({ status: 400, body: { success: false, code: "fx_unavailable", error: "" } }));
+});
+
+test("an order email's commission is the amount less price times shares", async () => {
+  const built = (await orderRows(nvda, "ticker:US:NVDA", SENT, "h1", [], fx)) as NormalizedImport;
+  const [trade, fee] = built.transactions;
+  assert.equal(trade.amount, "211.57");
+  assert.equal(trade.txn_date, "2026-11-16");
+  assert.equal(trade.match_key, "indmoney|2026-11-16|US:NVDA|buy|1.358761");
+  assert.equal(trade.source_key, "indmoney-email|h1");
+  assert.equal(trade.amount_inr, "19041.3");
+  assert.equal(fee.amount, "0.63");
+  assert.equal(fee.match_key, `${trade.match_key}|commission`);
+  assert.equal(built.source_kind, "indmoney_email");
+});
+
+test("a commission above 1% of the amount is refused", async () => {
+  const r = await orderRows({ ...nvda, amount: "220" }, "ticker:US:NVDA", SENT, "h1", [], fx);
+  assert.deepEqual(r, { status: "failed", code: "commission_out_of_range" });
+  const negative = await orderRows({ ...nvda, amount: "211" }, "ticker:US:NVDA", SENT, "h1", [], fx);
+  assert.equal("status" in negative && negative.code, "commission_out_of_range");
+});
+
+test("an order already in the export is skipped as covered, even a day apart", async () => {
+  assert.deepEqual(await orderRows(nvda, "ticker:US:NVDA", SENT, "h1", [exportRow({ txn_date: "2026-11-17" })], fx), {
+    status: "skipped", code: "covered_by_export",
+  });
+});
+
+test("the email's account follows the latest export row", async () => {
+  const built = (await orderRows(nvda, "ticker:US:NVDA", new Date("2026-12-02T15:00:00Z"), "h1", [exportRow()], fx)) as NormalizedImport;
+  assert.equal(built.account_ref, "INDMONEY GLOBAL");
+});
+
+test("a security is learned only from exactly one matching export trade", () => {
+  assert.equal(learnIdentity(nvda, SENT, [exportRow()]), "ticker:US:NVDA");
+  assert.equal(learnIdentity(nvda, SENT, []), null);
+  assert.equal(learnIdentity(nvda, SENT, [exportRow(), exportRow({ identity_key: "ticker:US:VTI" })]), null);
+  assert.equal(learnIdentity(nvda, SENT, [exportRow({ units: "1.3588" })]), null);
+});
+
+test("an export trade takes the email row's match_key so it replaces it", () => {
+  const incoming: NormalizedTransaction[] = [
+    { identity_key: "ticker:US:NVDA", account_ref: "A", txn_date: "2026-11-17", txn_type: "buy", raw_type: "Buy", description: null, units: "1.35876127", price: "1", amount: "1", currency: "USD", amount_inr: "1", source_key: "x", match_key: "indmoney|2026-11-17|US:NVDA|buy|1.358761" },
+    { identity_key: "ticker:US:NVDA", account_ref: "A", txn_date: "2026-11-17", txn_type: "fee", raw_type: "COMMISSION", description: null, units: null, price: null, amount: "1", currency: "USD", amount_inr: "1", source_key: "x|commission", match_key: "indmoney|2026-11-17|US:NVDA|buy|1.358761|commission" },
+  ];
+  const stored = [{ identity_key: "ticker:US:NVDA", txn_date: "2026-11-16", txn_type: "buy", units: "1.35876100", source_kind: "indmoney_email", match_key: "indmoney|2026-11-16|US:NVDA|buy|1.358761" }];
+  const out = adoptEmailMatchKeys(incoming, stored);
+  assert.equal(out[0].match_key, "indmoney|2026-11-16|US:NVDA|buy|1.358761");
+  assert.equal(out[1].match_key, "indmoney|2026-11-16|US:NVDA|buy|1.358761|commission");
+  assert.deepEqual(adoptEmailMatchKeys(incoming, []), incoming);
+});
+
+const growwMail = (over: Partial<FetchedMail> = {}): FetchedMail => ({
+  internalDate: new Date("2026-08-13T14:19:30Z"),
+  headers: [
+    { name: "Authentication-Results", value: "mx.google.com; dkim=pass header.i=@groww.in; dmarc=pass (p=QUARANTINE) header.from=groww.in" },
+    { name: "From", value: "Groww <noreply@groww.in>" },
+    { name: "To", value: "owner@gmail.com" },
+    { name: "Subject", value: "Report: Contract Note | 13-08-2026" },
+    { name: "Date", value: "Thu, 13 Aug 2026 14:19:21 +0000" },
+    { name: "Message-ID", value: "<note-1@ses.example>" },
+  ],
+  html: "<p>Contract note attached</p>",
+  pdfs: [{ attachmentId: "att1", size: 200_000 }],
+  ...over,
+});
+
+function fakeDeps(over: Partial<BrokerMailDeps> = {}) {
+  const rows = new Map<string, QueueRow>();
+  const updates: [string, QueuePatch][] = [];
+  let clock = new Date("2026-12-01T10:00:00Z").getTime();
+  const deps: BrokerMailDeps = {
+    listLabelMessages: async () => ["g1"],
+    internalDate: async () => new Date("2026-08-13T14:19:30Z"),
+    fetchMail: async () => growwMail(),
+    fetchAttachment: async () => new Uint8Array([1]),
+    ownerAddresses: async () => ["owner@gmail.com"],
+    queue: {
+      knownIds: async () => new Set(rows.keys()),
+      enqueue: async (r) => {
+        for (const x of r) {
+          rows.set(x.gmail_message_id, { id: x.gmail_message_id, gmail_message_id: x.gmail_message_id, internal_date: x.internal_date, status: "pending", code: null, first_attempt_at: null, message_id_hash: null, payload: {} });
+        }
+      },
+      claim: async () => {
+        const next = [...rows.values()].find((r) => r.status === "pending" && !updates.some(([id, p]) => id === r.id && p.status === "pending"));
+        if (!next) return null;
+        next.status = "processing";
+        next.first_attempt_at ??= new Date(clock).toISOString();
+        return { ...next };
+      },
+      update: async (id, patch) => {
+        updates.push([id, patch]);
+        const r = rows.get(id)!;
+        Object.assign(r, { status: patch.status, code: patch.code });
+        if (patch.payload) r.payload = patch.payload;
+        if (patch.message_id_hash) r.message_id_hash = patch.message_id_hash;
+      },
+      hashTaken: async () => false,
+      resolvedNames: async () => new Map(),
+      releaseWaiting: async () => 0,
+    },
+    indmoneyRows: async () => [],
+    importContractNote: async () => ({ status: 200, body: { success: true, import_id: "imp1", added: 2, skipped: 0, upgraded: 1 } }),
+    commit: async () => ({ import_id: "imp2", added: 2, skipped: 0 }),
+    fx,
+    now: () => new Date(clock),
+    ...over,
+  };
+  return { deps, rows, updates, advance: (ms: number) => { clock += ms; } };
+}
+
+test("an emailed contract note is queued, verified and imported", async () => {
+  const { deps, updates } = fakeDeps();
+  assert.deepEqual(await runBrokerMail(deps), { enqueued: 1, processed: 1 });
+  const [, patch] = updates[0];
+  assert.equal(patch.status, "imported");
+  assert.equal(patch.import_id, "imp1");
+  assert.equal(patch.kind, "groww_contract_note");
+  assert.equal(patch.message_id_hash?.length, 32);
+});
+
+test("an email that fails verification is skipped without being parsed", async () => {
+  let imported = false;
+  const { deps, updates } = fakeDeps({
+    fetchMail: async () => growwMail({ headers: growwMail().headers.map((h) => (h.name === "To" ? { ...h, value: "x@gmail.com" } : h)) }),
+    importContractNote: async () => { imported = true; throw new Error("must not run"); },
+  });
+  await runBrokerMail(deps);
+  assert.deepEqual(updates[0][1], { status: "skipped", code: "not_to_owner" });
+  assert.equal(imported, false);
+});
+
+test("a note with no PDF or several is failed, not guessed", async () => {
+  const { deps, updates } = fakeDeps({ fetchMail: async () => growwMail({ pdfs: [] }) });
+  await runBrokerMail(deps);
+  assert.equal(updates[0][1].code, "unexpected_attachments");
+});
+
+test("a Date header far from Gmail's receipt time is refused", async () => {
+  const { deps, updates } = fakeDeps({ fetchMail: async () => growwMail({ internalDate: new Date("2026-08-14T14:19:30Z") }) });
+  await runBrokerMail(deps);
+  assert.equal(updates[0][1].code, "date_mismatch");
+});
+
+test("a transient failure returns the row to pending, and a day later it is failed", async () => {
+  const first = fakeDeps({ fetchMail: async () => { throw new Error("Gmail 503"); } });
+  await runBrokerMail(first.deps);
+  assert.deepEqual(first.updates[0][1], { status: "pending", code: "transient_error" });
+
+  const late = fakeDeps({ fetchMail: async () => { throw new Error("Gmail 503"); } });
+  await late.deps.queue.enqueue([{ gmail_message_id: "g1", internal_date: "2026-08-13T14:19:30Z" }]);
+  late.rows.get("g1")!.first_attempt_at = "2026-11-29T10:00:00Z";
+  await runBrokerMail(late.deps);
+  assert.deepEqual(late.updates[0][1], { status: "failed", code: "transient_error" });
+});
+
+const indmoneyMail = (subject: string, html: string): FetchedMail => ({
+  internalDate: new Date("2026-11-16T19:39:10Z"),
+  headers: [
+    { name: "Authentication-Results", value: "mx.google.com; dmarc=pass header.from=transactions.indmoney.com" },
+    { name: "From", value: "<transactions@transactions.indmoney.com>" },
+    { name: "To", value: "owner@gmail.com" },
+    { name: "Subject", value: subject },
+    { name: "Date", value: "Mon, 16 Nov 2026 19:39:04 +0000" },
+    { name: "Message-ID", value: "<order-1@ses.example>" },
+  ],
+  html,
+  pdfs: [],
+});
+const orderHtml = "<td>Ticker:</td><td>Nvidia</td><td>Amount:</td><td>$212.2</td><td>Price:</td><td>$155.71</td><td>Shares:</td><td>1.358761</td><td>Order Type:</td><td>Market</td>";
+
+test("an order for an unknown security waits for the owner, keeping its parsed figures", async () => {
+  const { deps, updates } = fakeDeps({ fetchMail: async () => indmoneyMail("BUY order of Nvidia for $212.2 is successful", orderHtml) });
+  await runBrokerMail(deps);
+  const patch = updates[0][1];
+  assert.equal(patch.status, "waiting");
+  assert.equal(patch.code, "unknown_security");
+  assert.equal(patch.payload?.name, "Nvidia");
+  assert.equal(patch.payload?.order?.amount, "212.2");
+});
+
+test("an order whose security is learned from the export, and already in it, is skipped as covered", async () => {
+  const { deps, updates } = fakeDeps({
+    fetchMail: async () => indmoneyMail("BUY order of Nvidia for $212.2 is successful", orderHtml),
+    indmoneyRows: async () => [exportRow()],
+  });
+  await runBrokerMail(deps);
+  assert.equal(updates[0][1].code, "covered_by_export");
+  assert.equal(updates[0][1].payload?.identity_key, "ticker:US:NVDA");
+});
+
+test("a sell email waits for a parser instead of being guessed", async () => {
+  const { deps, updates } = fakeDeps({ fetchMail: async () => indmoneyMail("SELL order of Nvidia for $212.2 is successful", orderHtml) });
+  await runBrokerMail(deps);
+  assert.deepEqual([updates[0][1].status, updates[0][1].code], ["waiting", "no_parser"]);
+});
+
+test("a waiting row released after a pick is written from its stored payload without Gmail", async () => {
+  let fetched = 0;
+  let committed: NormalizedImport | null = null;
+  const { deps, rows, updates } = fakeDeps({
+    listLabelMessages: async () => [],
+    fetchMail: async () => { fetched++; return growwMail(); },
+    commit: async (p) => { committed = p; return { import_id: "imp9", added: 1, skipped: 0 }; },
+  });
+  rows.set("g9", {
+    id: "g9", gmail_message_id: "g9", internal_date: "2026-03-25T15:45:15Z", status: "pending", code: null, first_attempt_at: null,
+    message_id_hash: "a".repeat(32),
+    payload: {
+      verified: true, kind: "indmoney_dividend", sent_at: "2026-03-25T15:45:15Z", name: "Total International Stock Vanguard Etf",
+      dividend: { name: "Total International Stock Vanguard Etf", amount: "0.11", payDate: "2026-03-24" }, identity_key: "ticker:US:VXUS",
+    },
+  });
+  await runBrokerMail(deps);
+  assert.equal(fetched, 0);
+  assert.equal(updates[0][1].status, "imported");
+  const t = committed!.transactions[0];
+  assert.deepEqual([t.txn_type, t.amount, t.txn_date, t.amount_inr, t.source_key], ["dividend_payout", "0.11", "2026-03-24", "9.9", `indmoney-email|${"a".repeat(32)}`]);
+});
+
+test("the run stops when its time is up", async () => {
+  const many = fakeDeps({ listLabelMessages: async () => ["a", "b", "c"] });
+  const slow = many.deps.importContractNote;
+  many.deps.importContractNote = async (b) => { many.advance(3 * 60 * 1000); return slow(b); };
+  const result = await runBrokerMail(many.deps);
+  assert.equal(result.processed, 2);
+});

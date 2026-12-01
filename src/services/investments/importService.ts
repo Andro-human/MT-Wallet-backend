@@ -7,6 +7,7 @@ import {
   normalizeGrowwOrders,
   normalizeIndmoneyHoldings,
   normalizeIndmoneyTrades,
+  adoptEmailMatchKeys,
   type FxLookup,
 } from "./brokerNormalize.js";
 import { readFirstSheet, type Cell } from "./xlsx.js";
@@ -154,6 +155,9 @@ export async function runStatementImport(
 
   const identityKeys = normalized.import.assets.map((asset) => asset.identity_key);
   const existing = await deps.fetchExisting(input.userId, identityKeys);
+  if (normalized.import.source_kind === "indmoney_trades") {
+    normalized.import.transactions = adoptEmailMatchKeys(normalized.import.transactions, existing);
+  }
   const plan = buildImportPlan(normalized.import, normalized.schemes, existing);
   const checkOnly = CHECK_ONLY_KINDS.has(normalized.import.source_kind);
   const refusals = [
