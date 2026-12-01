@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
 import {
   classify,
   parseIndmoneyDividend,
@@ -9,16 +8,10 @@ import {
   verifySender,
   type MailHeader,
 } from "./brokerMail.js";
+import { expected, sampleFile } from "./__fixtures__/privateSamples.js";
 
-// Runs only on the owner's machine against real emails in ../investment-samples.
+// Runs only on the owner's machine against real emails beside expected.json.
 // Private files never enter the repository, and nothing here prints their contents.
-const dir = resolve(process.cwd(), "../investment-samples");
-const find = (re: RegExp) => (existsSync(dir) ? readdirSync(dir).find((f) => re.test(f)) : undefined);
-const nvdaOrder = find(/^BUY order of Nvidia .*\.eml$/);
-const vwraOrder = find(/^BUY order of Vanguard FTSE All-World .*\.eml$/);
-const dividend = find(/Dividend Received.*\.eml$/);
-const contractNote = find(/^Report_ Contract Note .*\.eml$/);
-
 /** Decodes RFC 2047 encoded-words, as Gmail's API does before returning a header. */
 const decodeWords = (value: string) =>
   value.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=\s*/g, (_, _charset, enc, text) =>
@@ -31,7 +24,7 @@ const quotedPrintable = (text: string) =>
   Buffer.from(text.replace(/=\r?\n/g, "").replace(/=([0-9A-F]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))), "latin1").toString("utf-8");
 
 function readEml(file: string): { headers: MailHeader[]; html: string; pdfs: number } {
-  const raw = readFileSync(resolve(dir, file), "utf-8");
+  const raw = readFileSync(file, "utf-8");
   const split = raw.search(/\r?\n\r?\n/);
   const headers = raw
     .slice(0, split)
@@ -50,33 +43,30 @@ function readEml(file: string): { headers: MailHeader[]; html: string; pdfs: num
 const owner = (headers: MailHeader[]) => [headers.find((h) => h.name.toLowerCase() === "to")!.value.replace(/.*<|>.*/g, "")];
 const subject = (headers: MailHeader[]) => headers.find((h) => h.name.toLowerCase() === "subject")!.value;
 
-test("both real INDmoney order emails verify and parse", { skip: !(nvdaOrder && vwraOrder) && "no sample" }, () => {
-  for (const [file, expected] of [
-    [nvdaOrder!, { name: "Nvidia", amount: "212.2", price: "155.71", shares: "1.358761" }],
-    [vwraOrder!, { name: "Vanguard FTSE All-World UCITS ETF (USD) Accumulating", amount: "340", price: "182.38", shares: "1.858647" }],
-  ] as const) {
-    const mail = readEml(file);
-    const v = verifySender(mail.headers, owner(mail.headers));
-    assert.deepEqual(v, { ok: true, broker: "indmoney", from: "transactions@transactions.indmoney.com" });
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+for (const [i, want] of ((expected?.indmoneyOrders ?? []) as any[]).entries()) {
+  const file = sampleFile(want.file);
+  test(`private INDmoney order email ${i + 1} verifies and parses`, { skip: !file && "no sample" }, () => {
+    const mail = readEml(file!);
+    assert.deepEqual(verifySender(mail.headers, owner(mail.headers)), { ok: true, broker: "indmoney", from: "transactions@transactions.indmoney.com" });
     assert.equal(classify("indmoney", subject(mail.headers)), "indmoney_order");
-    const order = parseIndmoneyOrder(subject(mail.headers), mail.html);
-    assert.deepEqual(order, { side: "BUY", orderType: "Market", ...expected });
+    assert.deepEqual(parseIndmoneyOrder(subject(mail.headers), mail.html), want.order);
     assert.deepEqual(verifySender(mail.headers, ["someone.else@gmail.com"]), { ok: false, code: "not_to_owner" });
-  }
-});
+  });
+}
 
-test("the real dividend email verifies through the organisational domain and parses", { skip: !dividend && "no sample" }, () => {
+const dividend = sampleFile(expected?.indmoneyDividend?.file);
+test("the private dividend email verifies through the organisational domain and parses", { skip: !dividend && "no sample" }, () => {
   const mail = readEml(dividend!);
   assert.equal(verifySender(mail.headers, owner(mail.headers)).ok, true);
   assert.equal(classify("indmoney", subject(mail.headers)), "indmoney_dividend");
-  assert.deepEqual(parseIndmoneyDividend(subject(mail.headers), mail.html), {
-    name: "Total International Stock Vanguard Etf", amount: "0.11", payDate: "2026-03-24",
-  });
+  assert.deepEqual(parseIndmoneyDividend(subject(mail.headers), mail.html), expected.indmoneyDividend.dividend);
 });
 
-test("the real Groww contract-note email verifies and carries one PDF", { skip: !contractNote && "no sample" }, () => {
+const contractNote = sampleFile(expected?.growwContractNoteEmail?.file);
+test("the private Groww contract-note email verifies and carries its PDF", { skip: !contractNote && "no sample" }, () => {
   const mail = readEml(contractNote!);
   assert.deepEqual(verifySender(mail.headers, owner(mail.headers)), { ok: true, broker: "groww", from: "noreply@groww.in" });
   assert.equal(classify("groww", subject(mail.headers)), "groww_contract_note");
-  assert.equal(mail.pdfs, 1);
+  assert.equal(mail.pdfs, expected.growwContractNoteEmail.pdfs);
 });

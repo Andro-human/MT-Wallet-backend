@@ -93,8 +93,8 @@ test("Alpha Vantage's rate-limit and error bodies are told apart from prices", (
 });
 
 test("London listings use Alpha Vantage's .LON suffix", () => {
-  assert.equal(alphaSymbol("VWRA", "LSE"), "VWRA.LON");
-  assert.equal(alphaSymbol("NVDA", "US"), "NVDA");
+  assert.equal(alphaSymbol("WRLD", "LSE"), "WRLD.LON");
+  assert.equal(alphaSymbol("ACME", "US"), "ACME");
 });
 
 const alphaFake = (over: Partial<AlphaDeps> & { statusRows?: SourceStatus[]; at?: string } = {}) => {
@@ -106,8 +106,8 @@ const alphaFake = (over: Partial<AlphaDeps> & { statusRows?: SourceStatus[]; at?
   };
   const deps: AlphaDeps = {
     listAssets: async () => [
-      { id: "nvda", isin: null, ticker: "NVDA", exchange: "US" },
-      { id: "vwra", isin: null, ticker: "VWRA", exchange: "LSE" },
+      { id: "nvda", isin: null, ticker: "ACME", exchange: "US" },
+      { id: "wrld", isin: null, ticker: "WRLD", exchange: "LSE" },
     ],
     assetIdsWithAnyPrice: async () => new Set<string>(),
     statuses: async () => over.statusRows ?? [],
@@ -129,7 +129,7 @@ const alphaFake = (over: Partial<AlphaDeps> & { statusRows?: SourceStatus[]; at?
 test("each ticker is priced once a day after the close, in dollars, with calls spaced out", async () => {
   const { deps, calls } = alphaFake();
   assert.deepEqual(await refreshAlphaPrices(deps), { calls: 2, priced: 2 });
-  assert.deepEqual(calls.symbols, ["NVDA", "VWRA.LON"]);
+  assert.deepEqual(calls.symbols, ["ACME", "WRLD.LON"]);
   assert.equal(calls.prices[0].currency, "USD");
   assert.deepEqual(calls.sleeps, [13_000]);
 });
@@ -142,25 +142,25 @@ test("only one backend instance runs the job at a time", async () => {
 
 test("a ticker already tried today is not called again", async () => {
   const { deps, calls } = alphaFake({
-    statusRows: [{ source: "alphavantage:NVDA", lastSuccess: new Date("2026-12-01T22:30:00Z"), lastError: null }],
+    statusRows: [{ source: "alphavantage:ACME", lastSuccess: new Date("2026-12-01T22:30:00Z"), lastError: null }],
   });
   await refreshAlphaPrices(deps);
-  assert.deepEqual(calls.symbols, ["VWRA.LON"]);
+  assert.deepEqual(calls.symbols, ["WRLD.LON"]);
 });
 
 test("an unknown ticker costs one call a day, not one per tick", async () => {
   const { deps, calls } = alphaFake({
-    statusRows: [{ source: "alphavantage:VWRA.LON", lastSuccess: null, lastError: new Date("2026-12-01T09:00:00Z") }],
+    statusRows: [{ source: "alphavantage:WRLD.LON", lastSuccess: null, lastError: new Date("2026-12-01T09:00:00Z") }],
     at: "2026-12-01T10:00:00Z",
   });
   await refreshAlphaPrices(deps);
-  assert.deepEqual(calls.symbols, ["NVDA"]);
+  assert.deepEqual(calls.symbols, ["ACME"]);
 });
 
 test("before the close only never-priced tickers are fetched", async () => {
   const { deps, calls } = alphaFake({ at: "2026-12-01T15:00:00Z", assetIdsWithAnyPrice: async () => new Set(["nvda"]) });
   await refreshAlphaPrices(deps);
-  assert.deepEqual(calls.symbols, ["VWRA.LON"]);
+  assert.deepEqual(calls.symbols, ["WRLD.LON"]);
 });
 
 test("a daily-limit reply stops the run and blocks the rest of the day", async () => {
@@ -168,7 +168,7 @@ test("a daily-limit reply stops the run and blocks the rest of the day", async (
     fetchDaily: async (s) => { limited.calls.symbols.push(s); return { Information: "25 requests per day" }; },
   });
   await refreshAlphaPrices(limited.deps);
-  assert.deepEqual(limited.calls.symbols, ["NVDA"]);
+  assert.deepEqual(limited.calls.symbols, ["ACME"]);
   assert.deepEqual(limited.calls.results, [["alphavantage", "daily limit"]]);
 
   const later = alphaFake({

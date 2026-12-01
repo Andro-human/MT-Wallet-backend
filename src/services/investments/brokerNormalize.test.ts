@@ -25,7 +25,7 @@ const growwFile = (...orders: Cell[][]): Cell[][] => [
 ];
 const order = (over: Partial<Record<string, string>> = {}): Cell[] => {
   const o = {
-    name: "EXAMPLE LTD", symbol: "EXMPL", isin: "INE000A01011", side: "BUY", qty: "10.0", value: "4355.12",
+    name: "EXAMPLE LTD", symbol: "EXMPL", isin: "INE000A01011", side: "BUY", qty: "10.0", value: "4321.09",
     exchange: "NSE", id: "1100000000000001", at: "02-01-2026 10:00 AM", status: "Executed", ...over,
   };
   return [o.name, o.symbol, o.isin, o.side, o.qty, o.value, o.exchange, o.id, o.at, o.status];
@@ -46,8 +46,8 @@ test("a Groww order becomes one ledger row keyed by exchange and order id", () =
   assert.equal(t.source_key, "groww|NSE|1100000000000001");
   assert.equal(t.txn_type, "buy");
   assert.equal(t.units, "154");
-  assert.equal(t.amount, "4355.12");
-  assert.equal(t.price, "28.28");
+  assert.equal(t.amount, "4321.09");
+  assert.equal(t.price, "28.059026");
   assert.equal(t.txn_date, "2026-01-02");
   assert.equal(r.import!.period_start, "2020-04-01");
   assert.equal(r.import!.period_end, "2026-11-30");
@@ -64,15 +64,15 @@ test("a sale is negative units and negative amount", () => {
 
 test("zero-value units of a known dividend ETF are reinvested dividends", () => {
   const r = normalizeGrowwOrders(growwFile(
-    order({ isin: "INF732E01037", qty: "0.01", value: "0.0", id: "16723741", at: "27-02-2023 03:30 PM" }),
-    order({ isin: "INF732E01037", qty: "0.01", value: "0.0", id: "84757060", at: "06-03-2023 03:30 PM" }),
+    order({ isin: "INF732E01037", qty: "0.01", value: "0.0", id: "11111111", at: "02-01-2023 03:30 PM" }),
+    order({ isin: "INF732E01037", qty: "0.01", value: "0.0", id: "22222222", at: "09-01-2023 03:30 PM" }),
   ));
   assert.deepEqual(r.refusals, []);
   const [a, b] = r.import!.transactions;
   assert.equal(a.txn_type, "dividend_reinvest");
   assert.equal(a.amount, "0");
   assert.equal(a.price, null);
-  assert.equal(a.source_key, "groww|INF732E01037|2023-02-27|BUY|0.01|0");
+  assert.equal(a.source_key, "groww|INF732E01037|2023-01-02|BUY|0.01|0");
   assert.notEqual(a.source_key, b.source_key);
 });
 
@@ -123,20 +123,20 @@ test("an INDmoney trade is converted at that day's rate, with its commission as 
   const r = await normalizeIndmoneyTrades([
     ["Total Trades", "1"],
     INDMONEY_HEADER,
-    ["2026-11-16", "NVDA", "Buy", "1.358761271", "155.708", "211.569999984868", "0.63", "FILLED", "INDMONEY GLOBAL"],
+    ["2026-05-11", "ACME", "Buy", "2.468135791", "98.765", "243.765431398115", "0.74", "FILLED", "INDMONEY GLOBAL"],
   ], fixedFx);
   assert.deepEqual(r.refusals, []);
   const [trade, fee] = r.import!.transactions;
-  assert.equal(trade.identity_key, "ticker:US:NVDA");
-  assert.equal(trade.units, "1.35876127");
-  assert.equal(trade.amount, "211.57");
+  assert.equal(trade.identity_key, "ticker:US:ACME");
+  assert.equal(trade.units, "2.46813579");
+  assert.equal(trade.amount, "243.77");
   assert.equal(trade.currency, "USD");
   assert.equal(trade.fx_rate, "93");
-  assert.equal(trade.amount_inr, "19676.01");
-  assert.equal(trade.match_key, "indmoney|2026-11-16|US:NVDA|buy|1.358761");
+  assert.equal(trade.amount_inr, "22670.61");
+  assert.equal(trade.match_key, "indmoney|2026-05-11|US:ACME|buy|2.468136");
   assert.equal(fee.txn_type, "fee");
-  assert.equal(fee.amount, "0.63");
-  assert.equal(fee.amount_inr, "58.59");
+  assert.equal(fee.amount, "0.74");
+  assert.equal(fee.amount_inr, "68.82");
   assert.equal(fee.match_key, `${trade.match_key}|commission`);
   assert.equal(r.import!.assets[0].price_source, "alphavantage");
 });
@@ -144,17 +144,17 @@ test("an INDmoney trade is converted at that day's rate, with its commission as 
 test("a London listing keeps its exchange, and no commission means no fee row", async () => {
   const r = await normalizeIndmoneyTrades([
     INDMONEY_HEADER,
-    ["2026-11-30", "LSE~VWRA", "Buy", "1.85864678", "182.38", "338.97999974", "0", "FILLED", "INDMONEY GLOBAL"],
+    ["2026-06-01", "LSE~WRLD", "Buy", "3.14159265", "101.25", "318.0862558125", "0", "FILLED", "INDMONEY GLOBAL"],
   ], fixedFx);
   assert.equal(r.import!.transactions.length, 1);
-  assert.equal(r.import!.transactions[0].identity_key, "ticker:LSE:VWRA");
+  assert.equal(r.import!.transactions[0].identity_key, "ticker:LSE:WRLD");
   assert.equal(r.import!.assets[0].exchange, "LSE");
 });
 
 test("a trade with no published rate within a week refuses the file", async () => {
   const r = await normalizeIndmoneyTrades([
     INDMONEY_HEADER,
-    ["2026-11-16", "NVDA", "Buy", "1", "100", "100", "0", "FILLED", "INDMONEY GLOBAL"],
+    ["2026-05-11", "ACME", "Buy", "1", "100", "100", "0", "FILLED", "INDMONEY GLOBAL"],
   ], async () => new Map());
   assert.equal(r.import, null);
   assert.equal(r.refusals[0].code, "fx_missing");
@@ -162,14 +162,14 @@ test("a trade with no published rate within a week refuses the file", async () =
 
 test("the email's rounded shares and the report's full shares share a match key", () => {
   assert.equal(
-    indmoneyMatchKey("2026-11-16", "US", "NVDA", "buy", "1.358761"),
-    indmoneyMatchKey("2026-11-16", "US", "NVDA", "buy", "1.35876127"),
+    indmoneyMatchKey("2026-05-11", "US", "ACME", "buy", "2.468136"),
+    indmoneyMatchKey("2026-05-11", "US", "ACME", "buy", "2.46813579"),
   );
 });
 
 test("INDmoney tickers split into exchange and symbol", () => {
-  assert.deepEqual(splitIndmoneyTicker("LSE~VWRA"), { exchange: "LSE", symbol: "VWRA" });
-  assert.deepEqual(splitIndmoneyTicker("NVDA"), { exchange: "US", symbol: "NVDA" });
+  assert.deepEqual(splitIndmoneyTicker("LSE~WRLD"), { exchange: "LSE", symbol: "WRLD" });
+  assert.deepEqual(splitIndmoneyTicker("ACME"), { exchange: "US", symbol: "ACME" });
   assert.equal(splitIndmoneyTicker("bad ticker!"), null);
 });
 
@@ -178,11 +178,11 @@ test("INDmoney holdings become observations named from the report", () => {
     ["Holdings Details"],
     ["As Of Date", "2026-12-01"],
     ["Symbol", "Name", "Quantity", "($) Cost Price", "($) Invested Value", "($) Market Price", "($) Market Value", "($) Unrealized Returns", "Broker"],
-    ["NVDA", "Nvidia", "1.358761271", "155.708", "211.57", "150.49", "204.48", "-7.09", "INDMONEY GLOBAL"],
+    ["ACME", "Acme Corp", "2.468135791", "98.765", "243.77", "95.00", "234.47", "-9.30", "INDMONEY GLOBAL"],
   ]);
-  assert.equal(r.import!.observations[0].units, "1.35876127");
+  assert.equal(r.import!.observations[0].units, "2.46813579");
   assert.equal(r.import!.observations[0].account_ref, "INDMONEY GLOBAL");
-  assert.equal(r.import!.assets[0].name, "Nvidia");
+  assert.equal(r.import!.assets[0].name, "Acme Corp");
 });
 
 test("a trade on a day with no published rate uses the latest earlier one and records its date", () => {

@@ -16,7 +16,7 @@ test("the same value printed differently has one canonical form", () => {
 });
 
 test("a database number is read at 8 decimals", () => {
-  assert.equal(fromScaled(toScaled(1.358761271)), "1.35876127");
+  assert.equal(fromScaled(toScaled(2.468135791)), "2.46813579");
 });
 
 test("malformed or over-precise input is rejected, not coerced to zero", () => {

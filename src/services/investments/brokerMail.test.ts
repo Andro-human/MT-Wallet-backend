@@ -21,7 +21,7 @@ const headers = (over: Partial<Record<string, string>> = {}, extra: MailHeader[]
   { name: "Authentication-Results", value: over.ar ?? results("dmarc=pass (p=QUARANTINE sp=QUARANTINE dis=NONE) header.from=transactions.indmoney.com") },
   { name: "From", value: over.from ?? "'Transactions INDmoney' <transactions@transactions.indmoney.com>" },
   { name: "To", value: over.to ?? "ownername@gmail.com" },
-  { name: "Subject", value: over.subject ?? "BUY order of Nvidia for $212.2 is successful" },
+  { name: "Subject", value: over.subject ?? "BUY order of Acme Corp for $244.51 is successful" },
 ];
 
 test("a genuine INDmoney email addressed to the owner is verified", () => {
@@ -91,47 +91,47 @@ test("subjects decide the kind of broker email", () => {
   assert.equal(classify("groww", "Report: Contract Note | 13-08-2026"), "groww_contract_note");
   assert.equal(classify("groww", "Contract Note for 06-02-2023"), "groww_contract_note");
   assert.equal(classify("groww", "Your monthly statement"), "other");
-  assert.equal(classify("indmoney", "BUY order of Nvidia for $212.2 is successful"), "indmoney_order");
-  assert.equal(classify("indmoney", "SELL order of Nvidia for $212.2 is successful"), "indmoney_order");
-  assert.equal(classify("indmoney", "🔔 Someone, Dividend Received: $0.11 from Total International Stock Vanguard Etf | Check Now"), "indmoney_dividend");
+  assert.equal(classify("indmoney", "BUY order of Acme Corp for $244.51 is successful"), "indmoney_order");
+  assert.equal(classify("indmoney", "SELL order of Acme Corp for $244.51 is successful"), "indmoney_order");
+  assert.equal(classify("indmoney", "🔔 Someone, Dividend Received: $0.27 from Example World Stock Etf | Check Now"), "indmoney_dividend");
   assert.equal(classify("indmoney", "Weekly market wrap"), "other");
 });
 
-const orderHtml = (amount = "$212.2", shares = "1.358761") =>
-  `<html><style>td{color:red}</style><table><tr><td>Ticker:</td><td>Nvidia</td></tr><tr><td>Amount:</td><td>${amount}</td></tr>`
-  + `<tr><td>Price:</td><td>$155.71</td></tr><tr><td>Shares:</td><td>${shares}</td></tr><tr><td>Order Type:</td><td>Market</td></tr></table></html>`;
+const orderHtml = (amount = "$244.51", shares = "2.468136") =>
+  `<html><style>td{color:red}</style><table><tr><td>Ticker:</td><td>Acme Corp</td></tr><tr><td>Amount:</td><td>${amount}</td></tr>`
+  + `<tr><td>Price:</td><td>$98.77</td></tr><tr><td>Shares:</td><td>${shares}</td></tr><tr><td>Order Type:</td><td>Market</td></tr></table></html>`;
 
 test("an order email gives name, amount, price and shares", () => {
-  assert.deepEqual(parseIndmoneyOrder("BUY order of Nvidia for $212.2 is successful", orderHtml()), {
-    side: "BUY", name: "Nvidia", amount: "212.2", price: "155.71", shares: "1.358761", orderType: "Market",
+  assert.deepEqual(parseIndmoneyOrder("BUY order of Acme Corp for $244.51 is successful", orderHtml()), {
+    side: "BUY", name: "Acme Corp", amount: "244.51", price: "98.77", shares: "2.468136", orderType: "Market",
   });
-  assert.equal(parseIndmoneyOrder("BUY order of Nvidia for $1,234.5 is successful", orderHtml("$1,234.5"))?.amount, "1234.5");
-  assert.equal(parseIndmoneyOrder("BUY order of Nvidia", orderHtml("$12,34.5")), null);
-  assert.equal(parseIndmoneyOrder("BUY order of Nvidia", orderHtml("212.2")), null);
+  assert.equal(parseIndmoneyOrder("BUY order of Acme Corp for $1,234.5 is successful", orderHtml("$1,234.5"))?.amount, "1234.5");
+  assert.equal(parseIndmoneyOrder("BUY order of Acme Corp", orderHtml("$12,34.5")), null);
+  assert.equal(parseIndmoneyOrder("BUY order of Acme Corp", orderHtml("244.51")), null);
 });
 
 test("amounts are read strictly", () => {
-  assert.equal(dollars("$0.11"), "0.11");
+  assert.equal(dollars("$0.27"), "0.27");
   assert.equal(dollars("$1,000"), "1000");
   assert.equal(dollars("$1.234"), null);
   assert.equal(dollars("USD 5"), null);
 });
 
-const dividendHtml = `<p>Hi Someone,</p><p>You have received a</p><b>dividend of $0.11</b><p>from your US stock holding in</p><b>Total International Stock Vanguard Etf</b><p>on 24 March 2026.</p>`;
-const dividendSubject = "🔔 Someone, Dividend Received: $0.11 from Total International Stock Vanguard Etf | Check Now";
+const dividendHtml = `<p>Hi Someone,</p><p>You have received a</p><b>dividend of $0.27</b><p>from your US stock holding in</p><b>Example World Stock Etf</b><p>on 19 June 2026.</p>`;
+const dividendSubject = "🔔 Someone, Dividend Received: $0.27 from Example World Stock Etf | Check Now";
 
 test("a dividend email gives the net amount, the security and the payout date", () => {
   assert.deepEqual(parseIndmoneyDividend(dividendSubject, dividendHtml), {
-    name: "Total International Stock Vanguard Etf", amount: "0.11", payDate: "2026-03-24",
+    name: "Example World Stock Etf", amount: "0.27", payDate: "2026-06-19",
   });
-  assert.equal(parseIndmoneyDividend(dividendSubject.replace("$0.11", "$0.12"), dividendHtml), null);
+  assert.equal(parseIndmoneyDividend(dividendSubject.replace("$0.27", "$0.12"), dividendHtml), null);
 });
 
 test("trade dates follow the exchange's clock, across midnight", () => {
-  const sent = new Date("2026-11-16T19:39:04Z");
-  assert.equal(exchangeDate(sent, "US"), "2026-11-16");
-  assert.equal(exchangeDate(new Date("2026-11-17T03:30:00Z"), "US"), "2026-11-16");
-  assert.equal(exchangeDate(new Date("2026-11-30T13:48:47Z"), "LSE"), "2026-11-30");
+  const sent = new Date("2026-05-11T19:39:04Z");
+  assert.equal(exchangeDate(sent, "US"), "2026-05-11");
+  assert.equal(exchangeDate(new Date("2026-05-12T03:30:00Z"), "US"), "2026-05-11");
+  assert.equal(exchangeDate(new Date("2026-06-01T13:48:47Z"), "LSE"), "2026-06-01");
   assert.equal(exchangeDate(new Date("2026-07-01T23:30:00Z"), "LSE"), "2026-07-02");
 });
 
@@ -161,6 +161,6 @@ test("a display name that looks like an allowed address does not pass as the sen
 });
 
 test("an encoded subject is decoded before it is classified", () => {
-  const encoded = `=?UTF-8?B?${Buffer.from("🔔 A, Dividend Received: $0.11 from X | Check Now").toString("base64")}?=`;
+  const encoded = `=?UTF-8?B?${Buffer.from("🔔 A, Dividend Received: $0.27 from X | Check Now").toString("base64")}?=`;
   assert.equal(classify("indmoney", encoded), "indmoney_dividend");
 });

@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { evaluateRule, resolveMerchantRules, type MerchantRule } from "./sms.js";
 
 const rule = (over: Partial<MerchantRule> = {}): MerchantRule => ({
-  raw_merchant: "animesh sinha",
-  mapped_merchant: "animesh sinha",
+  raw_merchant: "test person",
+  mapped_merchant: "test person",
   match_type: "exact",
   default_category_id: null,
   default_is_expense: null,
@@ -16,7 +16,7 @@ const rule = (over: Partial<MerchantRule> = {}): MerchantRule => ({
   ...over,
 });
 
-const ctx = { amount: 20000, merchant: "animesh sinha", transactedAt: "2026-09-01T07:09:00Z" };
+const ctx = { amount: 20000, merchant: "test person", transactedAt: "2026-09-01T07:09:00Z" };
 
 // The two rows a self-transfer actually had: one per toggle, saved nine seconds
 // apart, each setting a different field.
@@ -45,7 +45,7 @@ test("a single rule resolves exactly as it did before", () => {
   assert.equal(r.matched, 1);
   assert.equal(r.isExpense, true);
   assert.equal(r.categoryId, "cat-1");
-  assert.equal(r.merchant, "animesh sinha");
+  assert.equal(r.merchant, "test person");
 });
 
 test("the earliest matching rule wins a field the later ones also set", () => {
@@ -75,7 +75,7 @@ test("no match leaves every field null so the SMS direction decides", () => {
 });
 
 test("a contains rule folds alongside an exact one", () => {
-  const loose = rule({ raw_merchant: "animesh", match_type: "contains", default_category_id: "cat-2" });
+  const loose = rule({ raw_merchant: "test", match_type: "contains", default_category_id: "cat-2" });
   const r = resolveMerchantRules([loose, NOT_EXPENSE], ctx);
   assert.equal(r.matched, 2);
   assert.equal(r.categoryId, "cat-2");
@@ -84,7 +84,7 @@ test("a contains rule folds alongside an exact one", () => {
 
 test("amount and date conditions still gate a rule out of the fold", () => {
   const gated = rule({ amount_operator: "<", amount_threshold: 100, default_is_expense: true });
-  assert.equal(evaluateRule(gated, 20000, "animesh sinha", ctx.transactedAt), false);
+  assert.equal(evaluateRule(gated, 20000, "test person", ctx.transactedAt), false);
   const r = resolveMerchantRules([gated, NOT_EXPENSE], ctx);
   assert.equal(r.matched, 1);
   assert.equal(r.isExpense, false);
