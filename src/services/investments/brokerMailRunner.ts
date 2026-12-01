@@ -13,11 +13,25 @@ import { runBrokerMail, type BrokerMailDeps, type QueuePatch, type QueueRow, typ
 import { parseCasPdf } from "./casParse.js";
 import { usdInrLookup } from "./fx.js";
 import { runStatementImport } from "./importService.js";
-import { claimLease, commitStatementImport, fetchExistingLedger, recordSourceResult } from "./store.js";
+import { claimLease, commitStatementImport, fetchExistingLedger, recordSourceResult, releaseLease } from "./store.js";
 
 const SOURCE = "gmail-broker";
 const LEASE_MS = 10 * 60 * 1000;
 const PAGE = 1000;
+
+/** Supabase returns at most 1000 rows per request. */
+async function pages<T>(
+  page: (from: number) => PromiseLike<{ data: unknown[] | null; error: { message: string } | null }>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await page(from);
+    if (error) throw new Error(`queue lookup failed: ${error.message}`);
+    rows.push(...((data ?? []) as T[]));
+    if (!data || data.length < PAGE) break;
+  }
+  return rows;
+}
 
 function queueStore(userId: string): BrokerMailDeps["queue"] {
   return {
@@ -70,27 +84,34 @@ function queueStore(userId: string): BrokerMailDeps["queue"] {
       return (data ?? []).length > 0;
     },
     resolvedNames: async () => {
-      const { data, error } = await supabase
-        .from("broker_email_queue")
-        .select("payload")
-        .eq("user_id", userId)
-        .not("payload->>identity_key", "is", null);
-      if (error) throw new Error(`queue lookup failed: ${error.message}`);
+      const rows = await pages<{ payload: QueueRow["payload"] }>((from) =>
+        supabase
+          .from("broker_email_queue")
+          .select("payload, updated_at, id")
+          .eq("user_id", userId)
+          .not("payload->>identity_key", "is", null)
+          .order("updated_at")
+          .order("id")
+          .range(from, from + PAGE - 1),
+      );
       const names = new Map<string, string>();
-      for (const { payload } of data ?? []) {
+      for (const { payload } of rows) {
         if (payload?.name && payload?.identity_key) names.set(String(payload.name).trim().toLowerCase(), payload.identity_key);
       }
       return names;
     },
     releaseWaiting: async (names) => {
-      const { data, error } = await supabase
-        .from("broker_email_queue")
-        .select("id, payload")
-        .eq("user_id", userId)
-        .eq("status", "waiting")
-        .eq("code", "unknown_security");
-      if (error) throw new Error(`queue lookup failed: ${error.message}`);
-      const ready = (data ?? []).filter((r) => r.payload?.name && names.has(String(r.payload.name).trim().toLowerCase()));
+      const rows = await pages<{ id: string; payload: QueueRow["payload"] }>((from) =>
+        supabase
+          .from("broker_email_queue")
+          .select("id, payload")
+          .eq("user_id", userId)
+          .eq("status", "waiting")
+          .eq("code", "unknown_security")
+          .order("id")
+          .range(from, from + PAGE - 1),
+      );
+      const ready = rows.filter((r) => r.payload?.name && names.has(String(r.payload.name).trim().toLowerCase()));
       for (const r of ready) {
         const { error: updateError } = await supabase
           .from("broker_email_queue")
@@ -151,6 +172,14 @@ function realDeps(userId: string, labelId: string): BrokerMailDeps {
 export async function runBrokerMailPickup(): Promise<void> {
   if (!isGmailFullyAuthed() || !env.gmailTargetUserApiKey) return;
   if (!(await claimLease("broker-email", LEASE_MS))) return;
+  try {
+    await pickup(env.gmailTargetUserApiKey);
+  } finally {
+    await releaseLease("broker-email").catch(() => console.error("[broker-mail] lease release failed"));
+  }
+}
+
+async function pickup(apiKey: string): Promise<void> {
   let labelId: string;
   try {
     labelId = await getLabelIdByName(env.gmailInvestmentsLabelName);
@@ -159,7 +188,7 @@ export async function runBrokerMailPickup(): Promise<void> {
     return;
   }
   try {
-    const user = await getUserByApiKey(env.gmailTargetUserApiKey);
+    const user = await getUserByApiKey(apiKey);
     if (!user) throw new Error("no user for GMAIL_TARGET_USER_API_KEY");
     const result = await runBrokerMail(realDeps(user.id, labelId));
     await recordSourceResult(SOURCE, null);

@@ -113,7 +113,7 @@ router.post("/broker-mail/identity", async (req: Request, res: Response): Promis
       res.status(404).json({ success: false, code: "not_waiting", error: "That email is not waiting for a stock." });
       return;
     }
-    const { error } = await supabase
+    const { data: changed, error } = await supabase
       .from("broker_email_queue")
       .update({
         status: "pending",
@@ -121,8 +121,15 @@ router.post("/broker-mail/identity", async (req: Request, res: Response): Promis
         payload: { ...row.payload, identity_key: body.data.identity_key },
         updated_at: new Date().toISOString(),
       })
-      .eq("id", row.id);
+      .eq("id", row.id)
+      .eq("status", "waiting")
+      .eq("code", "unknown_security")
+      .select("id");
     if (error) throw new Error(error.message);
+    if (!changed || changed.length === 0) {
+      res.status(409).json({ success: false, code: "not_waiting", error: "That email changed while you were choosing. Reload and try again." });
+      return;
+    }
     res.json({ success: true });
     runBrokerMailPickup().catch(() => console.error("[investments] broker mail run after pick failed"));
   } catch {
