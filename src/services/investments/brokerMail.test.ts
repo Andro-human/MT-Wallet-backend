@@ -89,6 +89,7 @@ test("mail addressed to anyone but the owner fails, Gmail dots and tags aside", 
 
 test("subjects decide the kind of broker email", () => {
   assert.equal(classify("groww", "Report: Contract Note | 13-08-2026"), "groww_contract_note");
+  assert.equal(classify("groww", "Contract Note for 06-02-2023"), "groww_contract_note");
   assert.equal(classify("groww", "Your monthly statement"), "other");
   assert.equal(classify("indmoney", "BUY order of Nvidia for $212.2 is successful"), "indmoney_order");
   assert.equal(classify("indmoney", "SELL order of Nvidia for $212.2 is successful"), "indmoney_order");

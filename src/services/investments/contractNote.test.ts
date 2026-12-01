@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkAgainstStoredGroww, isContractNote, normalizeContractNote, splitPaise, type PdfItem } from "./contractNote.js";
+import { checkAgainstStoredGroww, completeBseOrderKeys, isContractNote, normalizeContractNote, splitPaise, type PdfItem } from "./contractNote.js";
 import type { ExistingLedgerRow } from "./importPlan.js";
 import type { NormalizedImport } from "./casNormalize.js";
 import { line, syntheticContractNote } from "./__fixtures__/syntheticContractNote.js";
@@ -49,8 +49,32 @@ test("charges become one levies row and one DP row per stock, summing to the pri
   assert.ok(fees.every((f) => f.units === null && f.price === null));
 });
 
-test("a BSE order number whose wrapped digits were missed is refused, not imported under a short key", () => {
-  refusedWith(note({ wrap: false }), "checks_failed");
+const shortNote = () => ok(note({ wrap: false }));
+const exportBse = (key: string, over: Partial<ExistingLedgerRow> = {}): ExistingLedgerRow => ({
+  source_key: key, identity_key: "isin:INF000B01012", account_ref: "1234567890", txn_date: "2026-01-12",
+  units: "-5.00000000", source_kind: "groww_orders", txn_type: "sell", amount: "-1000.00000000", ...over,
+});
+
+test("a BSE order number cut to 16 digits is completed from the one stored order it begins", () => {
+  assert.ok(shortNote().transactions.some((t) => t.source_key === "groww|BSE|1768180000000001"));
+  const r = completeBseOrderKeys(shortNote(), [exportBse("groww|BSE|1768180000000001123")]);
+  assert.deepEqual(r.refusals, []);
+  assert.ok(r.transactions.some((t) => t.source_key === "groww|BSE|1768180000000001123"));
+});
+
+test("a cut BSE order number with no stored order, or several, refuses the note", () => {
+  assert.equal(completeBseOrderKeys(shortNote(), [])[`refusals`][0].code, "bse_order_truncated");
+  const two = [exportBse("groww|BSE|1768180000000001123"), exportBse("groww|BSE|1768180000000001456")];
+  assert.equal(completeBseOrderKeys(shortNote(), two).refusals[0].code, "bse_order_truncated");
+  const otherDay = [exportBse("groww|BSE|1768180000000001123", { txn_date: "2026-01-13" })];
+  assert.equal(completeBseOrderKeys(shortNote(), otherDay).refusals[0].code, "bse_order_truncated");
+});
+
+test("a DP invoice line without a depository name is read", () => {
+  const items = note().map((i) => (i.str === "CDSL DP Charges" ? { ...i, str: "DP Charges" } : i));
+  const dp = ok(items).transactions.filter((t) => t.raw_type === "contract_note_dp");
+  assert.equal(dp.length, 2);
+  assert.ok(dp[0].description!.includes("DP 4.13"));
 });
 
 test("fills that do not add up to their total are refused", () => {
@@ -69,8 +93,15 @@ test("an unknown charge row is an unsupported layout", () => {
   refusedWith(note({ extraCharge: true, netAmount: "1985.62" }), "unsupported_layout");
 });
 
-test("DP charges that do not split evenly across the stocks sold are refused", () => {
-  refusedWith(note({ grossDp: "38.95" }), "checks_failed");
+test("a DP charge before GST that does not split evenly across the stocks sold is refused", () => {
+  const items = note().map((i) => (i.str === "33.00" ? { ...i, str: "33.01" } : i.str === "38.94" ? { ...i, str: "38.95" } : i));
+  refusedWith(items.map((i) => (i.str === "47.20" ? { ...i, str: "47.21" } : i)), "checks_failed");
+});
+
+test("GST that does not divide evenly is split in paise so the parts still sum", () => {
+  const items = note().map((i) => (i.str === "5.94" ? { ...i, str: "5.95" } : i.str === "38.94" ? { ...i, str: "38.95" } : i.str === "47.20" ? { ...i, str: "47.21" } : i));
+  const dp = ok(items).transactions.filter((t) => t.raw_type === "contract_note_dp").map((t) => t.amount);
+  assert.deepEqual(dp.sort(), ["23.6", "23.61"]);
 });
 
 test("a value in the options column makes it a mixed day, which is refused", () => {
@@ -130,9 +161,10 @@ test("a stored order on the same day that the note does not produce is refused a
   assert.deepEqual(ordinal.map((r) => r.code), ["key_mismatch"]);
 });
 
-test("a replacement that changes units, or moves the amount by a rupee or more, is refused", () => {
+test("a replacement that changes units, or moves the amount beyond price rounding, is refused", () => {
   assert.equal(checkAgainstStoredGroww(incoming(), [stored({ units: "-9.00000000" })])[0].code, "upgrade_mismatch");
-  assert.equal(checkAgainstStoredGroww(incoming(), [stored({ amount: "-1001.00000000" })])[0].code, "upgrade_mismatch");
+  assert.deepEqual(checkAgainstStoredGroww(incoming(), [stored({ amount: "-1005.00000000" })]), [], "10 shares may move ₹5");
+  assert.equal(checkAgainstStoredGroww(incoming(), [stored({ amount: "-1005.01000000" })])[0].code, "upgrade_mismatch");
 });
 
 test("an export imported over stored contract-note rows gets the same check in reverse", () => {
