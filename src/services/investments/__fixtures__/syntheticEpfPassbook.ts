@@ -43,7 +43,8 @@ export interface YearSpec {
 export interface PassbookSpec {
   memberId?: string;
   establishment?: string;
-  printedOn?: string;
+  /** Null leaves the "Printed On:" label out. */
+  printedOn?: string | null;
   headerDate?: string;
   headerBalances: [number, number, number];
   years: YearSpec[];
@@ -60,7 +61,12 @@ const totals = (label: string, v: [number, number, number]): Cells => [
 export function passbookLines(spec: PassbookSpec): PassbookLine[] {
   const lines: PassbookLine[] = [
     header(1, [[190, "Employees' Provident Fund Organisation"]]),
-    header(1, [[106, "/ Member Passbook"], [457, "Printed On:"], [499, `${spec.printedOn ?? "09-11-2026"} 10:00:00`]]),
+    header(
+      1,
+      spec.printedOn === null
+        ? [[106, "/ Member Passbook"]]
+        : [[106, "/ Member Passbook"], [457, "Printed On:"], [499, `${spec.printedOn ?? "09-11-2026"} 10:00:00`]],
+    ),
     header(1, [[26, "ESTABLISHMENT ID/NAME"], [165, "MEMBER ID/NAME"], [304, "DATE OF BIRTH"], [444, "UAN"]]),
     header(1, [[26, spec.establishment ?? "EXAMPLE SOFTWARE PRIVATE LIMITED"], [165, spec.memberId ?? SYNTHETIC_MEMBER_ID], [304, "01-01-1990"], [444, "100000000001"]]),
     header(1, [[38, `Closing Balance as on ${spec.headerDate ?? "31/03/2027"}`], [497, "All amounts in ₹ (INR)"]]),

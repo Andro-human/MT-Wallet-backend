@@ -11,7 +11,7 @@ import {
   type FxLookup,
 } from "./brokerNormalize.js";
 import { readFirstSheet, type Cell } from "./xlsx.js";
-import { isEpfPassbook, normalizeEpfPassbook } from "./epfPassbook.js";
+import { checkAgainstStoredPassbook, isEpfPassbook, normalizeEpfPassbook } from "./epfPassbook.js";
 import { checkAgainstStoredGroww, completeBseOrderKeys, isContractNote, normalizeContractNote, readPdfItems, type PdfItem } from "./contractNote.js";
 
 export interface ImportDeps {
@@ -24,7 +24,11 @@ export interface ImportDeps {
   fx: FxLookup;
   readSheet?: (bytes: Uint8Array) => Cell[][];
   readPdf?: (bytes: Uint8Array, password: string) => Promise<PdfItem[]>;
+  /** yyyy-MM-dd in India. */
+  today?: () => string;
 }
+
+const indiaToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
 
 export type ImportResult =
   | { status: 400; body: { success: false; code: string; error: string } }
@@ -87,7 +91,7 @@ async function normalizeFile(
     if (items && isEpfPassbook(items)) {
       let epf: ReturnType<typeof normalizeEpfPassbook>;
       try {
-        epf = normalizeEpfPassbook(items);
+        epf = normalizeEpfPassbook(items, (deps.today ?? indiaToday)());
       } catch {
         return failure("unreadable", "This EPF passbook has values that could not be read.");
       }
@@ -177,12 +181,14 @@ export async function runStatementImport(
   }
   const plan = buildImportPlan(normalized.import, normalized.schemes, existing);
   const checkOnly = CHECK_ONLY_KINDS.has(normalized.import.source_kind);
+  const passbook = checkAgainstStoredPassbook(normalized.import, existing);
   const refusals = [
     ...normalized.refusals,
     ...(checkOnly ? [] : plan.refusals),
     ...checkAgainstStoredGroww(normalized.import, existing),
+    ...passbook.refusals,
   ];
-  const notes = [...(normalized.notes ?? []), ...plan.notes, ...(checkOnly ? plan.refusals.map((r) => ({ ...r, code: "units_differ" })) : [])];
+  const notes = [...(normalized.notes ?? []), ...plan.notes, ...passbook.notes, ...(checkOnly ? plan.refusals.map((r) => ({ ...r, code: "units_differ" })) : [])];
 
   if (!input.commit) {
     return {

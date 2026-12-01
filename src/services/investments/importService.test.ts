@@ -221,6 +221,7 @@ test("an EPF passbook PDF is routed to its own parser and commits its rows and b
   const commit = await runStatementImport(input(true), deps);
   assert.equal(commit.status, 200);
   assert.equal(commits[0].assets[0].asset_class, "epf");
+  assert.equal(commits[0].replace_from, "2025-04-01");
   assert.equal(commits[0].observations[0].units, null);
 });
 

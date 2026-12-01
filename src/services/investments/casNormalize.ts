@@ -96,6 +96,8 @@ export interface NormalizedImport {
   assets: NormalizedAsset[];
   transactions: NormalizedTransaction[];
   observations: NormalizedObservation[];
+  /** Rows of these assets from this source dated from here to period_end, and absent from this file, are removed at commit. */
+  replace_from?: string | null;
 }
 
 export interface SchemeSummary {
