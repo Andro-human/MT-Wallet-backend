@@ -19,7 +19,7 @@ export async function fetchExistingLedger(userId: string, identityKeys: string[]
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await supabase
       .from("asset_transactions")
-      .select("id, source_key, asset_id, account_ref, txn_date, units")
+      .select("id, source_key, asset_id, account_ref, txn_date, units, source_kind, txn_type, amount")
       .eq("user_id", userId)
       .in("asset_id", [...keyById.keys()])
       .order("id")
@@ -32,6 +32,9 @@ export async function fetchExistingLedger(userId: string, identityKeys: string[]
         account_ref: row.account_ref,
         txn_date: row.txn_date,
         units: row.units === null ? null : Number(row.units).toFixed(8),
+        source_kind: row.source_kind,
+        txn_type: row.txn_type,
+        amount: row.amount === null ? null : Number(row.amount).toFixed(8),
       });
     }
     if (!data || data.length < PAGE) break;

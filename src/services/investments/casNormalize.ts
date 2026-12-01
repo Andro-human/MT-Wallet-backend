@@ -40,7 +40,8 @@ export type SourceKind =
   | "groww_orders"
   | "groww_holdings"
   | "indmoney_trades"
-  | "indmoney_holdings";
+  | "indmoney_holdings"
+  | "groww_contract_note";
 
 export interface NormalizedAsset {
   identity_key: string;

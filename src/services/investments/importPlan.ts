@@ -7,7 +7,20 @@ export interface ExistingLedgerRow {
   account_ref: string;
   txn_date: string;
   units: string | null;
+  source_kind?: string;
+  txn_type?: string;
+  amount?: string | null;
 }
+
+/** Mirrors public.investment_source_rank: a higher rank replaces a lower one on the same key. */
+const SOURCE_RANK: Record<string, number> = {
+  cas_detailed: 2,
+  groww_orders: 1,
+  groww_contract_note: 2,
+  indmoney_email: 1,
+  indmoney_trades: 2,
+};
+export const sourceRank = (kind: string | undefined) => (kind ? SOURCE_RANK[kind] ?? 0 : 0);
 
 export interface FundPreview {
   name: string;
@@ -21,12 +34,15 @@ export interface FundPreview {
   short: boolean;
   new_count: number;
   existing_count: number;
+  /** Stored rows from a lower-ranked source that this file replaces. */
+  upgrade_count: number;
 }
 
 export interface ImportPlan {
   funds: FundPreview[];
   new_count: number;
   existing_count: number;
+  upgrade_count: number;
   refusals: Refusal[];
   /** Shown in the preview; never block a commit. */
   notes: Refusal[];
@@ -45,10 +61,12 @@ export function buildImportPlan(
   schemes: SchemeSummary[],
   existing: ExistingLedgerRow[],
 ): ImportPlan {
-  const existingKeys = new Set(existing.map((row) => row.source_key));
+  const existingByKey = new Map(existing.map((row) => [row.source_key, row]));
+  const incomingRank = sourceRank(normalized.source_kind);
   const derived = new Map<string, bigint>();
   const newCount = new Map<string, number>();
   const existingCount = new Map<string, number>();
+  const upgradeCount = new Map<string, number>();
   const add = (map: Map<string, bigint>, key: string, units: string | null) =>
     map.set(key, (map.get(key) ?? 0n) + (units === null ? 0n : toScaled(units)));
   const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1);
@@ -58,8 +76,9 @@ export function buildImportPlan(
   }
   for (const txn of normalized.transactions) {
     const key = holdingKey(txn.identity_key, txn.account_ref);
-    if (existingKeys.has(txn.source_key)) {
-      bump(existingCount, key);
+    const stored = existingByKey.get(txn.source_key);
+    if (stored) {
+      bump(stored.source_kind !== undefined && sourceRank(stored.source_kind) < incomingRank ? upgradeCount : existingCount, key);
     } else {
       bump(newCount, key);
       add(derived, key, txn.units);
@@ -96,13 +115,16 @@ export function buildImportPlan(
       short,
       new_count: newCount.get(key) ?? 0,
       existing_count: existingCount.get(key) ?? 0,
+      upgrade_count: upgradeCount.get(key) ?? 0,
     };
   });
 
+  const total = (map: Map<string, number>) => [...map.values()].reduce((a, b) => a + b, 0);
   return {
     funds,
-    new_count: [...newCount.values()].reduce((a, b) => a + b, 0),
-    existing_count: [...existingCount.values()].reduce((a, b) => a + b, 0),
+    new_count: total(newCount),
+    existing_count: total(existingCount),
+    upgrade_count: total(upgradeCount),
     refusals,
     notes,
   };

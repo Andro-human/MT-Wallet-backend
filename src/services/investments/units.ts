@@ -65,7 +65,7 @@ export function roundDecimal(raw: string | number | null | undefined, places: nu
   return sign === "-" && value !== 0n ? `-${result}` : result;
 }
 
-function scaledAt(text: string, places: number): bigint {
+export function scaledAt(text: string, places: number): bigint {
   const rounded = roundDecimal(text, places);
   if (rounded === null) throw new Error("not a decimal number");
   const [whole, fraction = ""] = rounded.replace("-", "").split(".");
@@ -73,7 +73,7 @@ function scaledAt(text: string, places: number): bigint {
   return rounded.startsWith("-") ? -magnitude : magnitude;
 }
 
-function formatScaled(value: bigint, places: number): string {
+export function formatScaled(value: bigint, places: number): string {
   const negative = value < 0n;
   const digits = (negative ? -value : value).toString().padStart(places + 1, "0");
   const whole = places === 0 ? digits : digits.slice(0, -places);

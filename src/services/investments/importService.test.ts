@@ -5,6 +5,7 @@ import { BadPasswordError, UnreadableStatementError } from "./casParse.js";
 import type { NormalizedImport } from "./casNormalize.js";
 import type { ExistingLedgerRow } from "./importPlan.js";
 import { syntheticCas } from "./__fixtures__/syntheticCas.js";
+import { syntheticContractNote } from "./__fixtures__/syntheticContractNote.js";
 
 function fakeDeps(overrides: Partial<ImportDeps> = {}) {
   const stored: ExistingLedgerRow[] = [];
@@ -153,4 +154,54 @@ test("a spreadsheet from somewhere else is unsupported", async () => {
   const result = await runStatementImport(input(false, XLSX), fakeDeps({ readSheet: () => [["Date", "Amount"]] }).deps);
   assert.equal(result.status, 400);
   assert.equal("code" in result.body && result.body.code, "unsupported");
+});
+
+const noteDeps = (stored: ExistingLedgerRow[] = []) =>
+  fakeDeps({
+    readPdf: async () => syntheticContractNote(),
+    parse: async () => { throw new Error("a contract note never reaches the CAS parser"); },
+    fetchExisting: async () => stored,
+  });
+
+const exportRow = (over: Partial<ExistingLedgerRow> = {}): ExistingLedgerRow => ({
+  source_key: "groww|NSE|1300000000000001",
+  identity_key: "isin:INE000A01011",
+  account_ref: "1234567890",
+  txn_date: "2026-01-12",
+  units: "-10.00000000",
+  source_kind: "groww_orders",
+  txn_type: "sell",
+  amount: "-999.80000000",
+  ...over,
+});
+
+test("a contract note PDF is routed to its own parser, and the preview counts rows it replaces", async () => {
+  const result = await runStatementImport(input(false), noteDeps([exportRow()]).deps);
+  assert.equal(result.status, 200);
+  assert.ok("funds" in result.body);
+  assert.equal(result.body.statement.kind, "groww_contract_note");
+  assert.equal(result.body.upgrade_count, 1);
+  assert.equal(result.body.existing_count, 0);
+  assert.equal(result.body.new_count, 5);
+  assert.deepEqual(result.body.refusals, []);
+  assert.ok(result.body.notes.some((n) => n.code === "charges"));
+});
+
+test("a contract note that disagrees with the stored export is refused at commit", async () => {
+  const { deps, commits } = noteDeps([exportRow({ units: "-9.00000000" })]);
+  const result = await runStatementImport(input(true), deps);
+  assert.equal(result.status, 422);
+  assert.equal("refusals" in result.body && result.body.refusals[0].code, "upgrade_mismatch");
+  assert.equal(commits.length, 0);
+});
+
+test("a contract note that cannot be imported is one fixed error", async () => {
+  const result = await runStatementImport(input(false), fakeDeps({ readPdf: async () => syntheticContractNote({ optionsOnly: true }) }).deps);
+  assert.equal(result.status, 400);
+  assert.equal("code" in result.body && result.body.code, "no_stock_trades");
+});
+
+test("a wrong password reported by the PDF reader is a bad password", async () => {
+  const result = await runStatementImport(input(false), fakeDeps({ readPdf: async () => { throw new BadPasswordError("x"); } }).deps);
+  assert.equal("code" in result.body && result.body.code, "bad_password");
 });
