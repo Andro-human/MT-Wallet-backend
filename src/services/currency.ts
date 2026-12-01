@@ -1,108 +1,104 @@
 /**
- * Currency conversion service
- * Fetches real-time exchange rates and converts foreign currencies to INR
+ * Converts a foreign-currency amount to rupees at today's rate.
+ *
+ * Sources, in order: exchangerate-api.com (every currency), Frankfurter (the
+ * ECB's ~30 currencies), then the latest USD rate stored in fx_rates. There is
+ * no hard-coded table: a stale constant is a silent error. When no source has
+ * a rate the amount is kept 1:1 and `estimated` is set, so the caller can flag
+ * the transaction for review instead of trusting it.
  */
+import { supabase } from "./supabase.js";
 
-interface ExchangeRates {
-  [currency: string]: number; // Rate to convert 1 unit of currency to INR
+/** Rupees per one unit of each currency. */
+type Rates = Record<string, number>;
+
+export interface CurrencyDeps {
+  fetchJson: (url: string) => Promise<unknown>;
+  latestStoredRate: (currency: string) => Promise<number | null>;
+  now: () => number;
 }
 
-// Cache for exchange rates (refresh every hour)
-let cachedRates: ExchangeRates | null = null;
-let cacheTimestamp: number = 0;
-const CACHE_DURATION_MS = 60 * 60 * 1000; // 1 hour
+export interface Conversion {
+  amountINR: number;
+  rate: number;
+  source: "live" | "ecb" | "stored" | "none";
+  /** No rate was found; amountINR is the foreign amount unchanged. */
+  estimated: boolean;
+}
 
-// Fallback rates in case API fails
-const FALLBACK_RATES: ExchangeRates = {
-  INR: 1,
-  USD: 83,
-  EUR: 90,
-  GBP: 105,
-  AED: 22.6,
-  SGD: 62,
-  JPY: 0.55,
-  CAD: 61,
-  AUD: 54,
-};
+const CACHE_MS = 60 * 60 * 1000;
 
-/**
- * Fetch exchange rates from a free API
- * Using exchangerate-api.com free tier (1500 requests/month)
- */
-async function fetchExchangeRates(): Promise<ExchangeRates> {
-  try {
-    // Free API - no key needed for basic usage
-    const response = await fetch(
-      "https://api.exchangerate-api.com/v4/latest/INR"
-    );
+async function fetchJson(url: string): Promise<unknown> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
 
-    if (!response.ok) {
-      throw new Error(`API returned ${response.status}`);
+async function latestStoredRate(currency: string): Promise<number | null> {
+  const { data, error } = await supabase
+    .from("fx_rates")
+    .select("inr_per_unit")
+    .eq("currency", currency)
+    .order("rate_date", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error || !data) return null;
+  const rate = Number(data.inr_per_unit);
+  return rate > 0 ? rate : null;
+}
+
+const defaultDeps: CurrencyDeps = { fetchJson, latestStoredRate, now: () => Date.now() };
+
+/** Inverts rates quoted from INR ("1 INR = x units") into rupees per unit. */
+function fromInrQuotes(quotes: unknown): Rates {
+  const rates: Rates = {};
+  if (!quotes || typeof quotes !== "object") return rates;
+  for (const [currency, perInr] of Object.entries(quotes as Record<string, unknown>)) {
+    if (typeof perInr === "number" && perInr > 0) rates[currency.toUpperCase()] = 1 / perInr;
+  }
+  return rates;
+}
+
+export function createCurrencyConverter(deps: CurrencyDeps = defaultDeps) {
+  const cache: { live?: { rates: Rates; at: number }; ecb?: { rates: Rates; at: number } } = {};
+
+  async function cached(kind: "live" | "ecb", url: string, pick: (body: unknown) => unknown): Promise<Rates> {
+    const hit = cache[kind];
+    if (hit && deps.now() - hit.at < CACHE_MS) return hit.rates;
+    try {
+      const rates = fromInrQuotes(pick(await deps.fetchJson(url)));
+      if (Object.keys(rates).length === 0) return {};
+      cache[kind] = { rates, at: deps.now() };
+      return rates;
+    } catch (error) {
+      console.warn(`[Currency] ${kind} rates unavailable:`, (error as Error).message);
+      return {};
     }
+  }
 
-    const data = (await response.json()) as { rates: Record<string, number> };
+  return async function convertToINR(amount: number, currency: string): Promise<Conversion> {
+    const code = currency.toUpperCase();
+    if (code === "INR") return { amountINR: amount, rate: 1, source: "live", estimated: false };
 
-    // API returns rates FROM INR, we need TO INR
-    // So we invert: 1/rate gives us how many INR per 1 unit of foreign currency
-    const rates: ExchangeRates = { INR: 1 };
+    const found = async (): Promise<{ rate: number; source: Conversion["source"] } | null> => {
+      const live = await cached("live", "https://api.exchangerate-api.com/v4/latest/INR", (b) => (b as { rates?: unknown })?.rates);
+      if (live[code]) return { rate: live[code], source: "live" };
+      const ecb = await cached("ecb", "https://api.frankfurter.dev/v1/latest?base=INR", (b) => (b as { rates?: unknown })?.rates);
+      if (ecb[code]) return { rate: ecb[code], source: "ecb" };
+      const stored = await deps.latestStoredRate(code);
+      return stored ? { rate: stored, source: "stored" } : null;
+    };
 
-    for (const [currency, rate] of Object.entries(data.rates)) {
-      if (typeof rate === "number" && rate > 0) {
-        rates[currency] = 1 / rate;
-      }
+    const hit = await found();
+    if (!hit) {
+      console.warn(`[Currency] No rate for ${code}; keeping the amount unconverted and flagging it for review`);
+      return { amountINR: amount, rate: 1, source: "none", estimated: true };
     }
-
-    console.log(
-      `[Currency] Fetched rates - USD: ${rates.USD?.toFixed(2)}, EUR: ${rates.EUR?.toFixed(2)}`
-    );
-    return rates;
-  } catch (error) {
-    console.warn("[Currency] Failed to fetch rates, using fallback:", error);
-    return FALLBACK_RATES;
-  }
+    return { amountINR: Math.round(amount * hit.rate * 100) / 100, rate: hit.rate, source: hit.source, estimated: false };
+  };
 }
 
-/**
- * Get exchange rates (cached)
- */
-async function getExchangeRates(): Promise<ExchangeRates> {
-  const now = Date.now();
-
-  if (cachedRates && now - cacheTimestamp < CACHE_DURATION_MS) {
-    return cachedRates;
-  }
-
-  cachedRates = await fetchExchangeRates();
-  cacheTimestamp = now;
-  return cachedRates;
-}
-
-/**
- * Convert an amount from a foreign currency to INR
- */
-export async function convertToINR(
-  amount: number,
-  currency: string
-): Promise<{ amountINR: number; rate: number }> {
-  const currencyUpper = currency.toUpperCase();
-
-  if (currencyUpper === "INR") {
-    return { amountINR: amount, rate: 1 };
-  }
-
-  const rates = await getExchangeRates();
-  const rate = rates[currencyUpper] || FALLBACK_RATES[currencyUpper];
-
-  if (!rate) {
-    console.warn(
-      `[Currency] Unknown currency: ${currency}, using 1:1 conversion`
-    );
-    return { amountINR: amount, rate: 1 };
-  }
-
-  const amountINR = Math.round(amount * rate * 100) / 100; // Round to 2 decimal places
-  return { amountINR, rate };
-}
+export const convertToINR = createCurrencyConverter();
 
 /**
  * Check if a currency is foreign (not INR)
