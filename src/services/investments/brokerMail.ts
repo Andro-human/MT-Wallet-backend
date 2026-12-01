@@ -43,18 +43,35 @@ export function stripCommentsAndQuotes(value: string): string {
   return out;
 }
 
+/** RFC 2047 encoded-words, in case a header reaches us undecoded. */
+export function decodeWords(value: string): string {
+  return value.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=\s*/g, (_, _charset, enc: string, text: string) =>
+    enc.toUpperCase() === "B"
+      ? Buffer.from(text, "base64").toString("utf-8")
+      : Buffer.from(
+          text.replace(/_/g, " ").replace(/=([0-9A-F]{2})/gi, (_m: string, h: string) => String.fromCharCode(parseInt(h, 16))),
+          "latin1",
+        ).toString("utf-8"),
+  );
+}
+
+/**
+ * Each comma-separated part must hold exactly one address: one "@" and at
+ * most one "<". A display name that itself looks like an address makes the
+ * part unreadable rather than letting the first match win.
+ */
 function addresses(value: string): string[] {
-  const bare = stripCommentsAndQuotes(value);
+  const bare = stripCommentsAndQuotes(decodeWords(value));
   return bare
     .split(",")
     .map((part) => {
+      if ((part.match(/@/g) ?? []).length !== 1 || (part.match(/</g) ?? []).length > 1) return null;
       const angled = /<([^<>\s]+@[^<>\s]+)>/.exec(part);
       if (angled) return angled[1];
       const plain = /^\s*([^\s<>]+@[^\s<>]+)\s*$/.exec(part);
       return plain ? plain[1] : null;
     })
-    .filter((a): a is string => a !== null)
-    .map((a) => a.toLowerCase());
+    .map((a) => (a === null ? "" : a.toLowerCase()));
 }
 
 /** Gmail ignores dots and +tags in the local part, and googlemail.com is gmail.com. */
@@ -75,9 +92,32 @@ export type Verified = { ok: true; broker: Broker; from: string } | { ok: false;
  * the owner. Both brokers' DKIM signatures cover To, so a forwarded copy of
  * someone else's genuine email fails the To check.
  */
+/**
+ * Headers Google adds above its own Authentication-Results on SMTP delivery
+ * (checked against real broker mail). Anything else above it means the
+ * topmost result may have been written by someone other than Google.
+ */
+const GOOGLE_TRACE_HEADERS = new Set([
+  "delivered-to",
+  "received",
+  "x-received",
+  "arc-seal",
+  "arc-message-signature",
+  "arc-authentication-results",
+  "return-path",
+  "received-spf",
+]);
+
 export function verifySender(headers: MailHeader[], ownerAddresses: string[]): Verified {
-  const results = header(headers, "authentication-results")[0];
-  if (!results) return { ok: false, code: "no_auth_results" };
+  // Mail pulled in by Gmail's POP fetcher keeps the sender's own headers, so
+  // a forged result could sit on top.
+  if (header(headers, "x-gmail-fetch-info").length > 0) return { ok: false, code: "fetched_mail" };
+  const at = headers.findIndex((h) => h.name.toLowerCase() === "authentication-results");
+  if (at < 0) return { ok: false, code: "no_auth_results" };
+  if (headers.slice(0, at).some((h) => !GOOGLE_TRACE_HEADERS.has(h.name.toLowerCase()))) {
+    return { ok: false, code: "untrusted_auth_results" };
+  }
+  const results = headers[at];
   const [authserv, ...clauses] = stripCommentsAndQuotes(results.value).split(";").map((s) => s.trim());
   if (authserv.toLowerCase() !== "mx.google.com") return { ok: false, code: "untrusted_auth_results" };
   const dmarc = clauses.filter((c) => /^dmarc\s*=/i.test(c));
@@ -88,7 +128,7 @@ export function verifySender(headers: MailHeader[], ownerAddresses: string[]): V
 
   const fromHeaders = header(headers, "from");
   const from = fromHeaders.length === 1 ? addresses(fromHeaders[0].value) : [];
-  if (from.length !== 1) return { ok: false, code: "from_unclear" };
+  if (from.length !== 1 || !from[0]) return { ok: false, code: "from_unclear" };
   const broker = SENDERS[from[0]];
   if (!broker) return { ok: false, code: "unknown_sender" };
   const domain = from[0].split("@")[1];
@@ -97,12 +137,12 @@ export function verifySender(headers: MailHeader[], ownerAddresses: string[]): V
   const toHeaders = header(headers, "to");
   const to = toHeaders.length === 1 ? addresses(toHeaders[0].value) : [];
   const owners = new Set(ownerAddresses.map(normalizeAddress));
-  if (to.length !== 1 || !owners.has(normalizeAddress(to[0]))) return { ok: false, code: "not_to_owner" };
+  if (to.length !== 1 || !to[0] || !owners.has(normalizeAddress(to[0]))) return { ok: false, code: "not_to_owner" };
   return { ok: true, broker, from: from[0] };
 }
 
 export function classify(broker: Broker, subject: string): MailKind {
-  const s = subject.trim();
+  const s = decodeWords(subject).trim();
   if (broker === "groww") return /^Report: Contract Note \| \d{2}-\d{2}-\d{4}$/.test(s) ? "groww_contract_note" : "other";
   if (/^(BUY|SELL) order of .+ is successful$/.test(s)) return "indmoney_order";
   if (/Dividend Received: \$[\d,]+(?:\.\d+)? from .+/.test(s)) return "indmoney_dividend";

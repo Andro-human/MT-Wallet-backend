@@ -139,3 +139,27 @@ test("Message-IDs are stored only as a hash", () => {
   assert.equal(h.length, 32);
   assert.equal(h, hashMessageId(" <abc@ses.example> "));
 });
+
+test("mail fetched by Gmail over POP, or with foreign headers above Google's result, is not trusted", () => {
+  assert.deepEqual(verifySender(headers({}, [{ name: "X-Gmail-Fetch-Info", value: "owner@example.com 1 pop.example.com 995" }]), OWNER), {
+    ok: false, code: "fetched_mail",
+  });
+  assert.deepEqual(verifySender(headers({}, [{ name: "X-Mailer", value: "x" }]), OWNER), { ok: false, code: "untrusted_auth_results" });
+  const trace = ["Delivered-To", "Received", "X-Received", "ARC-Seal", "ARC-Message-Signature", "ARC-Authentication-Results", "Return-Path", "Received", "Received-SPF"]
+    .map((name) => ({ name, value: "x" }));
+  assert.equal(verifySender(headers({}, trace), OWNER).ok, true);
+});
+
+test("a display name that looks like an allowed address does not pass as the sender", () => {
+  assert.deepEqual(verifySender(headers({ from: "<transactions@transactions.indmoney.com> <x@transactions.indmoney.com>" }), OWNER), {
+    ok: false, code: "from_unclear",
+  });
+  assert.deepEqual(verifySender(headers({ from: "transactions@transactions.indmoney.com <x@transactions.indmoney.com>" }), OWNER), {
+    ok: false, code: "from_unclear",
+  });
+});
+
+test("an encoded subject is decoded before it is classified", () => {
+  const encoded = `=?UTF-8?B?${Buffer.from("🔔 A, Dividend Received: $0.11 from X | Check Now").toString("base64")}?=`;
+  assert.equal(classify("indmoney", encoded), "indmoney_dividend");
+});

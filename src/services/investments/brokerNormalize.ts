@@ -418,43 +418,79 @@ export function normalizeIndmoneyHoldings(rows: Cell[][]): BrokerNormalized {
 
 const DAY_MS = 86_400_000;
 const EMAIL_MATCH_UNITS = 1_000_000n;
+const COMMISSION = "|commission";
+
+interface StoredForAdoption {
+  source_key: string;
+  identity_key: string;
+  txn_date: string;
+  txn_type?: string;
+  units: string | null;
+  source_kind?: string;
+  match_key?: string | null;
+}
+
+const microUnits = (v: string) => {
+  const r = roundDecimal(v, 6)!;
+  const [w, f = ""] = r.replace("-", "").split(".");
+  const n = BigInt(w) * EMAIL_MATCH_UNITS + BigInt(f.padEnd(6, "0"));
+  return r.startsWith("-") ? -n : n;
+};
 
 /**
- * An emailed INDmoney trade's date comes from the send time and its shares
- * are rounded to 6 dp, so its match_key can differ from the report's for the
- * same trade. Before the report is committed, each of its trades that
- * matches one stored email row (same asset and side, a day either side,
- * shares within 1e-6) takes that row's match_key, so the commit replaces the
- * email row instead of adding a second copy.
+ * Emailed INDmoney trades carry a match_key unique to their email, so before
+ * the trades report is committed each of its trades is paired with at most
+ * one stored email row (same asset and side, a day either side, shares
+ * within 1e-6, nearest first) and takes that row's key. The commit then
+ * replaces the email row instead of adding a second copy. Pairing is one to
+ * one, so two identical buys on a day stay two trades. Where the email
+ * inferred a commission and the report has none, a zero fee row is added so
+ * the email's commission is replaced too.
  */
-export function adoptEmailMatchKeys(
-  transactions: NormalizedTransaction[],
-  stored: { identity_key: string; txn_date: string; txn_type?: string; units: string | null; source_kind?: string; match_key?: string | null }[],
-): NormalizedTransaction[] {
+export function adoptEmailMatchKeys(transactions: NormalizedTransaction[], stored: StoredForAdoption[]): NormalizedTransaction[] {
   const emails = stored.filter((r) => r.source_kind === "indmoney_email" && r.match_key && (r.txn_type === "buy" || r.txn_type === "sell"));
-  const micro = (v: string) => {
-    const r = roundDecimal(v, 6)!;
-    const [w, f = ""] = r.replace("-", "").split(".");
-    const n = BigInt(w) * EMAIL_MATCH_UNITS + BigInt(f.padEnd(6, "0"));
-    return r.startsWith("-") ? -n : n;
+  const emailFees = new Set(stored.filter((r) => r.source_kind === "indmoney_email" && r.txn_type === "fee" && r.match_key).map((r) => r.match_key!));
+  const days = (a: string, b: string) => Math.abs(Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / DAY_MS;
+  const gap = (a: string, b: string) => {
+    const d = microUnits(a) - microUnits(b);
+    return d < 0n ? -d : d;
   };
   const used = new Set<string>();
   const rekeyed = new Map<string, string>();
+
   const out = transactions.map((t) => {
     if ((t.txn_type !== "buy" && t.txn_type !== "sell") || !t.units || !t.match_key) return t;
-    const hits = emails.filter((e) => {
-      if (e.identity_key !== t.identity_key || e.txn_type !== t.txn_type || !e.units || used.has(e.match_key!)) return false;
-      const days = Math.abs(Date.parse(`${e.txn_date}T00:00:00Z`) - Date.parse(`${t.txn_date}T00:00:00Z`)) / DAY_MS;
-      const diff = micro(e.units) - micro(t.units!);
-      return days <= 1 && diff <= 1n && diff >= -1n;
+    const hit = emails
+      .filter((e) => !used.has(e.source_key) && e.identity_key === t.identity_key && e.txn_type === t.txn_type && e.units
+        && days(e.txn_date, t.txn_date) <= 1 && gap(e.units, t.units!) <= 1n)
+      .sort((a, b) => days(a.txn_date, t.txn_date) - days(b.txn_date, t.txn_date)
+        || Number(gap(a.units!, t.units!) - gap(b.units!, t.units!)) || a.source_key.localeCompare(b.source_key))[0];
+    if (!hit) return t;
+    used.add(hit.source_key);
+    rekeyed.set(t.source_key, hit.match_key!);
+    return { ...t, match_key: hit.match_key! };
+  });
+
+  const withFees = out.map((t) => {
+    if (t.txn_type !== "fee" || !t.source_key.endsWith(COMMISSION)) return t;
+    const key = rekeyed.get(t.source_key.slice(0, -COMMISSION.length));
+    return key ? { ...t, match_key: `${key}${COMMISSION}` } : t;
+  });
+  const fees = new Set(withFees.filter((t) => t.txn_type === "fee").map((t) => t.source_key));
+  for (const [tradeKey, key] of rekeyed) {
+    if (fees.has(`${tradeKey}${COMMISSION}`) || !emailFees.has(`${key}${COMMISSION}`)) continue;
+    const trade = withFees.find((t) => t.source_key === tradeKey)!;
+    withFees.push({
+      ...trade,
+      txn_type: "fee",
+      raw_type: "COMMISSION",
+      units: null,
+      price: null,
+      amount: "0",
+      amount_inr: "0",
+      source_key: `${tradeKey}${COMMISSION}`,
+      match_key: `${key}${COMMISSION}`,
     });
-    if (hits.length !== 1 || hits[0].match_key === t.match_key) return t;
-    used.add(hits[0].match_key!);
-    rekeyed.set(t.match_key, hits[0].match_key!);
-    return { ...t, match_key: hits[0].match_key! };
-  });
-  return out.map((t) => {
-    const base = t.match_key?.endsWith("|commission") ? t.match_key.slice(0, -"|commission".length) : null;
-    return base && rekeyed.has(base) ? { ...t, match_key: `${rekeyed.get(base)}|commission` } : t;
-  });
+  }
+  return withFees;
 }

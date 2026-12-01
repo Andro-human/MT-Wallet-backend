@@ -195,3 +195,9 @@ export async function claimLease(name: string, ttlMs: number): Promise<boolean> 
   if (error) throw new Error(`lease claim failed: ${error.message}`);
   return (data ?? []).length > 0;
 }
+
+/** Ends a lease early so the next caller need not wait out its time. */
+export async function releaseLease(name: string): Promise<void> {
+  const { error } = await supabase.from("price_source_status").update({ last_success_at: null }).eq("source", `lease:${name}`);
+  if (error) throw new Error(`lease release failed: ${error.message}`);
+}

@@ -378,7 +378,8 @@ export async function listMessageIdsWithLabel(labelId: string): Promise<string[]
 
 export async function getMessageInternalDate(id: string): Promise<Date> {
   const res = await getGmailClient().users.messages.get({ userId: "me", id, format: "minimal" });
-  return new Date(Number(res.data.internalDate ?? Date.now()));
+  if (!res.data.internalDate) throw new Error("message has no internalDate");
+  return new Date(Number(res.data.internalDate));
 }
 
 export async function getAttachmentBytes(messageId: string, attachmentId: string): Promise<Uint8Array> {
@@ -404,8 +405,9 @@ export async function getBrokerMessage(id: string): Promise<BrokerMessage> {
     for (const child of part.parts ?? []) await walk(child);
   };
   if (msg.payload) await walk(msg.payload);
+  if (!msg.internalDate) throw new Error("message has no internalDate");
   return {
-    internalDate: new Date(Number(msg.internalDate ?? Date.now())),
+    internalDate: new Date(Number(msg.internalDate)),
     headers,
     html: html.length > 0 ? html.join("\n") : null,
     pdfs,

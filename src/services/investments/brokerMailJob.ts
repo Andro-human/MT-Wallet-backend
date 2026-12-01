@@ -1,5 +1,6 @@
 import {
   classify,
+  decodeWords,
   exchangeDate,
   hashMessageId,
   parseIndmoneyDividend,
@@ -25,7 +26,14 @@ export interface QueuePayload {
   dividend?: IndmoneyDividend;
   /** The security's name as the email prints it; the key the owner's pick is remembered under. */
   name?: string;
+  /** Set only by the owner's pick. It alone teaches other emails what a name means. */
   identity_key?: string;
+  /**
+   * Matched from an export trade for this one email. Never reused for other
+   * emails: a wrong match would otherwise misbook every later email with
+   * this name, beyond any export's reach to correct.
+   */
+  learned_identity_key?: string;
 }
 
 export interface QueueRow {
@@ -122,14 +130,22 @@ function splitIdentity(identityKey: string): { exchange: string; symbol: string 
   return m ? { exchange: m[1], symbol: m[2] } : null;
 }
 
-/** The export's trade for an emailed order: same side, shares within 1e-6, a day either side. */
+/**
+ * The export's trade for an emailed order: same side and exchange-clock date,
+ * fractional shares within 1e-6, and only one security fits. A whole number
+ * of shares is too common to identify a trade by.
+ */
 export function learnIdentity(order: IndmoneyOrder, sentAt: Date, stored: StoredIndmoneyRow[]): string | null {
-  const date = exchangeDate(sentAt, "US");
+  if (!order.shares.includes(".") || /\.0*$/.test(order.shares)) return null;
   const side = order.side === "BUY" ? "buy" : "sell";
   const signed = side === "sell" ? `-${order.shares}` : order.shares;
   const ids = new Set(
     stored
-      .filter((r) => r.source_kind === "indmoney_trades" && r.txn_type === side && dayDiff(r.txn_date, date) <= 1 && unitsClose(r.units, signed))
+      .filter((r) => {
+        if (r.source_kind !== "indmoney_trades" || r.txn_type !== side || !unitsClose(r.units, signed)) return false;
+        const exchange = splitIdentity(r.identity_key)?.exchange ?? "US";
+        return r.txn_date === exchangeDate(sentAt, exchange);
+      })
       .map((r) => r.identity_key),
   );
   return ids.size === 1 ? [...ids][0] : null;
@@ -166,13 +182,19 @@ export async function orderRows(
   if (coveredByExport(identityKey, date, order.shares, stored)) return final("skipped", "covered_by_export");
 
   const trade = multiplyDecimal(order.price, order.shares, 2);
-  const commission = toScaled(order.amount) - toScaled(trade);
+  let commission = toScaled(order.amount) - toScaled(trade);
+  // The printed price is rounded to the cent, so a commission-free fill can
+  // come out a little below zero.
+  const rounding = toScaled(multiplyDecimal(order.shares, "0.005", 8)) + toScaled("0.01");
+  if (commission < 0n && -commission <= rounding) commission = 0n;
   if (commission < 0n || commission * 100n > toScaled(order.amount)) return final("failed", "commission_out_of_range");
 
   const rate = (await fx([date])).get(date);
   if (!rate) throw new TransientError("fx_unavailable");
   const account = accountRef(stored);
-  const match = indmoneyMatchKey(date, id.exchange, id.symbol, "buy", order.shares);
+  // Unique per email: two identical buys on one day must stay two rows. The
+  // export finds this key through adoptEmailMatchKeys, not by equality.
+  const match = `${indmoneyMatchKey(date, id.exchange, id.symbol, "buy", order.shares)}|e:${hash}`;
   const key = `indmoney-email|${hash}`;
   const base = {
     identity_key: identityKey,
@@ -242,6 +264,8 @@ export async function dividendRows(
       fx_rate_date: rate.rate_date,
       amount_inr: multiplyDecimal(dividend.amount, rate.rate, 2),
       source_key: `indmoney-email|${hash}`,
+      // A resent copy carries a new Message-ID; this keeps it from being a second dividend.
+      match_key: `indmoney-div|${dividend.payDate}|${id.exchange}:${id.symbol}|${dividend.amount}`,
     },
   ]);
 }
@@ -272,9 +296,11 @@ async function resolveAndWrite(deps: BrokerMailDeps, payload: QueuePayload, name
     const order = payload.order;
     if (order.side !== "BUY" || order.orderType !== "Market") return final("waiting", "no_parser", { payload });
     const sentAt = new Date(payload.sent_at!);
-    const identity = payload.identity_key ?? names.get(nameKey(order.name)) ?? learnIdentity(order, sentAt, stored);
+    const known = payload.identity_key ?? names.get(nameKey(order.name));
+    const learned = known ? undefined : (payload.learned_identity_key ?? learnIdentity(order, sentAt, stored) ?? undefined);
+    const identity = known ?? learned;
     if (!identity) return final("waiting", "unknown_security", { payload });
-    const resolved = { ...payload, identity_key: identity };
+    const resolved: QueuePayload = known ? { ...payload, identity_key: known } : { ...payload, learned_identity_key: learned };
     return commitOutcome(deps, await orderRows(order, identity, sentAt, hash, stored, deps.fx), resolved);
   }
   if (payload.dividend) {
@@ -295,7 +321,7 @@ export async function processRow(row: QueueRow, deps: BrokerMailDeps, names: Map
   const verified = verifySender(mail.headers, await deps.ownerAddresses());
   if (!verified.ok) return final("skipped", verified.code);
 
-  const subject = headerValue(mail.headers, "subject") ?? "";
+  const subject = decodeWords(headerValue(mail.headers, "subject") ?? "");
   const kind = classify(verified.broker, subject);
   const messageId = headerValue(mail.headers, "message-id");
   if (!messageId) return final("failed", "no_message_id", { kind });

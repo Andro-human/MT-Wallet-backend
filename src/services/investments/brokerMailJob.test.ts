@@ -49,7 +49,7 @@ test("an order email's commission is the amount less price times shares", async 
   const [trade, fee] = built.transactions;
   assert.equal(trade.amount, "211.57");
   assert.equal(trade.txn_date, "2026-11-16");
-  assert.equal(trade.match_key, "indmoney|2026-11-16|US:NVDA|buy|1.358761");
+  assert.equal(trade.match_key, "indmoney|2026-11-16|US:NVDA|buy|1.358761|e:h1");
   assert.equal(trade.source_key, "indmoney-email|h1");
   assert.equal(trade.amount_inr, "19041.3");
   assert.equal(fee.amount, "0.63");
@@ -75,11 +75,50 @@ test("the email's account follows the latest export row", async () => {
   assert.equal(built.account_ref, "INDMONEY GLOBAL");
 });
 
-test("a security is learned only from exactly one matching export trade", () => {
+test("a security is learned only from exactly one matching export trade on the same day", () => {
   assert.equal(learnIdentity(nvda, SENT, [exportRow()]), "ticker:US:NVDA");
   assert.equal(learnIdentity(nvda, SENT, []), null);
   assert.equal(learnIdentity(nvda, SENT, [exportRow(), exportRow({ identity_key: "ticker:US:VTI" })]), null);
   assert.equal(learnIdentity(nvda, SENT, [exportRow({ units: "1.3588" })]), null);
+  assert.equal(learnIdentity(nvda, SENT, [exportRow({ txn_date: "2026-11-17" })]), null);
+  assert.equal(learnIdentity({ ...nvda, shares: "1" }, SENT, [exportRow({ units: "1" })]), null);
+});
+
+test("a commission-free fill a fraction of a cent below zero is clamped, not refused", async () => {
+  const built = (await orderRows({ ...nvda, amount: "211.56" }, "ticker:US:NVDA", SENT, "h1", [], fx)) as NormalizedImport;
+  assert.equal(built.transactions.length, 1);
+  assert.equal(built.transactions[0].amount, "211.57");
+});
+
+test("a dividend carries a match_key so a resent copy is not a second dividend", async () => {
+  const { dividendRows } = await import("./brokerMailJob.js");
+  const built = (await dividendRows({ name: "x", amount: "0.11", payDate: "2026-03-24" }, "ticker:US:VXUS", "h1", [], fx)) as NormalizedImport;
+  assert.equal(built.transactions[0].match_key, "indmoney-div|2026-03-24|US:VXUS|0.11");
+});
+
+const emailRow = (key: string, units = "1.35876100") => ({
+  source_key: `indmoney-email|${key}`, identity_key: "ticker:US:NVDA", txn_date: "2026-11-16", txn_type: "buy", units,
+  source_kind: "indmoney_email", match_key: `indmoney|2026-11-16|US:NVDA|buy|1.358761|e:${key}`,
+});
+const exportTrade = (n: number): NormalizedTransaction => ({
+  identity_key: "ticker:US:NVDA", account_ref: "A", txn_date: "2026-11-16", txn_type: "buy", raw_type: "Buy", description: null,
+  units: "1.35876127", price: "1", amount: "1", currency: "USD", amount_inr: "1", source_key: `x|${n}`,
+  match_key: "indmoney|2026-11-16|US:NVDA|buy|1.358761",
+});
+
+test("two identical buys on one day pair one to one with two email rows", () => {
+  const out = adoptEmailMatchKeys([exportTrade(0), exportTrade(1)], [emailRow("a"), emailRow("b")]);
+  assert.deepEqual(out.map((t) => t.match_key), [emailRow("a").match_key, emailRow("b").match_key]);
+  const one = adoptEmailMatchKeys([exportTrade(0), exportTrade(1)], [emailRow("a")]);
+  assert.deepEqual(one.map((t) => t.match_key), [emailRow("a").match_key, exportTrade(1).match_key]);
+});
+
+test("an email commission the export does not have is replaced by a zero fee", () => {
+  const emailFee = { ...emailRow("a"), source_key: "indmoney-email|a|commission", txn_type: "fee", units: null, match_key: `${emailRow("a").match_key}|commission` };
+  const out = adoptEmailMatchKeys([exportTrade(0)], [emailRow("a"), emailFee]);
+  assert.equal(out.length, 2);
+  assert.deepEqual([out[1].txn_type, out[1].amount, out[1].source_key, out[1].match_key], ["fee", "0", "x|0|commission", emailFee.match_key]);
+  assert.equal(adoptEmailMatchKeys([exportTrade(0)], [emailRow("a")]).length, 1);
 });
 
 test("an export trade takes the email row's match_key so it replaces it", () => {
@@ -87,7 +126,7 @@ test("an export trade takes the email row's match_key so it replaces it", () => 
     { identity_key: "ticker:US:NVDA", account_ref: "A", txn_date: "2026-11-17", txn_type: "buy", raw_type: "Buy", description: null, units: "1.35876127", price: "1", amount: "1", currency: "USD", amount_inr: "1", source_key: "x", match_key: "indmoney|2026-11-17|US:NVDA|buy|1.358761" },
     { identity_key: "ticker:US:NVDA", account_ref: "A", txn_date: "2026-11-17", txn_type: "fee", raw_type: "COMMISSION", description: null, units: null, price: null, amount: "1", currency: "USD", amount_inr: "1", source_key: "x|commission", match_key: "indmoney|2026-11-17|US:NVDA|buy|1.358761|commission" },
   ];
-  const stored = [{ identity_key: "ticker:US:NVDA", txn_date: "2026-11-16", txn_type: "buy", units: "1.35876100", source_kind: "indmoney_email", match_key: "indmoney|2026-11-16|US:NVDA|buy|1.358761" }];
+  const stored = [{ source_key: "indmoney-email|h", identity_key: "ticker:US:NVDA", txn_date: "2026-11-16", txn_type: "buy", units: "1.35876100", source_kind: "indmoney_email", match_key: "indmoney|2026-11-16|US:NVDA|buy|1.358761" }];
   const out = adoptEmailMatchKeys(incoming, stored);
   assert.equal(out[0].match_key, "indmoney|2026-11-16|US:NVDA|buy|1.358761");
   assert.equal(out[1].match_key, "indmoney|2026-11-16|US:NVDA|buy|1.358761|commission");
@@ -231,7 +270,8 @@ test("an order whose security is learned from the export, and already in it, is 
   });
   await runBrokerMail(deps);
   assert.equal(updates[0][1].code, "covered_by_export");
-  assert.equal(updates[0][1].payload?.identity_key, "ticker:US:NVDA");
+  assert.equal(updates[0][1].payload?.learned_identity_key, "ticker:US:NVDA");
+  assert.equal(updates[0][1].payload?.identity_key, undefined, "a learned match must never teach other emails");
 });
 
 test("a sell email waits for a parser instead of being guessed", async () => {
