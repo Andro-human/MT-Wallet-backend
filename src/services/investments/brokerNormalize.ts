@@ -101,7 +101,7 @@ export function splitIndmoneyTicker(raw: string): { exchange: string; symbol: st
   return { exchange: m[1] ?? "US", symbol: m[2] };
 }
 
-function usAsset(exchange: string, symbol: string, name?: string): NormalizedAsset {
+export function usAsset(exchange: string, symbol: string, name?: string): NormalizedAsset {
   return {
     identity_key: `ticker:${exchange}:${symbol}`,
     asset_class: "us_stock",
@@ -414,4 +414,47 @@ export function normalizeIndmoneyHoldings(rows: Cell[][]): BrokerNormalized {
     closing_units: o.units,
   }));
   return finish("indmoney_holdings", account, asOf, asOf, assets, [], observations, schemes, refusals);
+}
+
+const DAY_MS = 86_400_000;
+const EMAIL_MATCH_UNITS = 1_000_000n;
+
+/**
+ * An emailed INDmoney trade's date comes from the send time and its shares
+ * are rounded to 6 dp, so its match_key can differ from the report's for the
+ * same trade. Before the report is committed, each of its trades that
+ * matches one stored email row (same asset and side, a day either side,
+ * shares within 1e-6) takes that row's match_key, so the commit replaces the
+ * email row instead of adding a second copy.
+ */
+export function adoptEmailMatchKeys(
+  transactions: NormalizedTransaction[],
+  stored: { identity_key: string; txn_date: string; txn_type?: string; units: string | null; source_kind?: string; match_key?: string | null }[],
+): NormalizedTransaction[] {
+  const emails = stored.filter((r) => r.source_kind === "indmoney_email" && r.match_key && (r.txn_type === "buy" || r.txn_type === "sell"));
+  const micro = (v: string) => {
+    const r = roundDecimal(v, 6)!;
+    const [w, f = ""] = r.replace("-", "").split(".");
+    const n = BigInt(w) * EMAIL_MATCH_UNITS + BigInt(f.padEnd(6, "0"));
+    return r.startsWith("-") ? -n : n;
+  };
+  const used = new Set<string>();
+  const rekeyed = new Map<string, string>();
+  const out = transactions.map((t) => {
+    if ((t.txn_type !== "buy" && t.txn_type !== "sell") || !t.units || !t.match_key) return t;
+    const hits = emails.filter((e) => {
+      if (e.identity_key !== t.identity_key || e.txn_type !== t.txn_type || !e.units || used.has(e.match_key!)) return false;
+      const days = Math.abs(Date.parse(`${e.txn_date}T00:00:00Z`) - Date.parse(`${t.txn_date}T00:00:00Z`)) / DAY_MS;
+      const diff = micro(e.units) - micro(t.units!);
+      return days <= 1 && diff <= 1n && diff >= -1n;
+    });
+    if (hits.length !== 1 || hits[0].match_key === t.match_key) return t;
+    used.add(hits[0].match_key!);
+    rekeyed.set(t.match_key, hits[0].match_key!);
+    return { ...t, match_key: hits[0].match_key! };
+  });
+  return out.map((t) => {
+    const base = t.match_key?.endsWith("|commission") ? t.match_key.slice(0, -"|commission".length) : null;
+    return base && rekeyed.has(base) ? { ...t, match_key: `${rekeyed.get(base)}|commission` } : t;
+  });
 }

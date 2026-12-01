@@ -335,3 +335,79 @@ export async function startOrRenewWatch(userId: string): Promise<{ historyId: st
 
   return { historyId: newHistoryId, expiresAt };
 }
+
+// ── Broker mail (investments) ────────────────────────────────────────────────
+// Read separately from the bank-alert path above: whole messages with headers
+// in order, HTML and PDF attachments, never the cleaned/truncated body.
+
+export interface BrokerMessage {
+  internalDate: Date;
+  /** In message order, topmost first, as Gmail returns them. */
+  headers: { name: string; value: string }[];
+  html: string | null;
+  pdfs: { attachmentId: string; size: number }[];
+}
+
+let cachedMailboxAddress: string | null = null;
+
+export async function getMailboxAddress(): Promise<string> {
+  if (cachedMailboxAddress) return cachedMailboxAddress;
+  const res = await getGmailClient().users.getProfile({ userId: "me" });
+  if (!res.data.emailAddress) throw new Error("Gmail profile has no email address");
+  cachedMailboxAddress = res.data.emailAddress;
+  return cachedMailboxAddress;
+}
+
+/** Every message id carrying the label. `labelIds` filters exactly; a `label:` search would tokenise the name. */
+export async function listMessageIdsWithLabel(labelId: string): Promise<string[]> {
+  const gmail = getGmailClient();
+  const ids: string[] = [];
+  let pageToken: string | undefined;
+  do {
+    const res: { data: gmail_v1.Schema$ListMessagesResponse } = await gmail.users.messages.list({
+      userId: "me",
+      labelIds: [labelId],
+      maxResults: 500,
+      pageToken,
+    });
+    for (const m of res.data.messages ?? []) if (m.id) ids.push(m.id);
+    pageToken = res.data.nextPageToken ?? undefined;
+  } while (pageToken);
+  return ids;
+}
+
+export async function getMessageInternalDate(id: string): Promise<Date> {
+  const res = await getGmailClient().users.messages.get({ userId: "me", id, format: "minimal" });
+  return new Date(Number(res.data.internalDate ?? Date.now()));
+}
+
+export async function getAttachmentBytes(messageId: string, attachmentId: string): Promise<Uint8Array> {
+  const res = await getGmailClient().users.messages.attachments.get({ userId: "me", messageId, id: attachmentId });
+  if (!res.data.data) throw new Error("attachment has no data");
+  return new Uint8Array(Buffer.from(res.data.data, "base64url"));
+}
+
+export async function getBrokerMessage(id: string): Promise<BrokerMessage> {
+  const res = await getGmailClient().users.messages.get({ userId: "me", id, format: "full" });
+  const msg = res.data;
+  const headers = (msg.payload?.headers ?? []).map((h) => ({ name: h.name ?? "", value: h.value ?? "" }));
+  const html: string[] = [];
+  const pdfs: BrokerMessage["pdfs"] = [];
+  const walk = async (part: gmail_v1.Schema$MessagePart): Promise<void> => {
+    const isPdf = part.mimeType === "application/pdf" || /\.pdf$/i.test(part.filename ?? "");
+    if (isPdf && part.body?.attachmentId) {
+      pdfs.push({ attachmentId: part.body.attachmentId, size: part.body.size ?? 0 });
+    } else if (part.mimeType === "text/html") {
+      if (part.body?.data) html.push(Buffer.from(part.body.data, "base64url").toString("utf-8"));
+      else if (part.body?.attachmentId) html.push(Buffer.from(await getAttachmentBytes(id, part.body.attachmentId)).toString("utf-8"));
+    }
+    for (const child of part.parts ?? []) await walk(child);
+  };
+  if (msg.payload) await walk(msg.payload);
+  return {
+    internalDate: new Date(Number(msg.internalDate ?? Date.now())),
+    headers,
+    html: html.length > 0 ? html.join("\n") : null,
+    pdfs,
+  };
+}
