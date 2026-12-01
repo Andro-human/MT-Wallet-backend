@@ -16,6 +16,7 @@ import { runStatementImport } from "./importService.js";
 import { claimLease, commitStatementImport, fetchExistingLedger, recordSourceResult, releaseLease } from "./store.js";
 
 const SOURCE = "gmail-broker";
+const PASSWORD_SOURCE = "gmail-broker-password";
 const LEASE_MS = 10 * 60 * 1000;
 const PAGE = 1000;
 
@@ -142,9 +143,29 @@ async function indmoneyRows(userId: string): Promise<StoredIndmoneyRow[]> {
   }));
 }
 
+/**
+ * Which app and process read the password, and its shape. Written to
+ * price_source_status, which every signed-in user can read, so nothing derived
+ * from the password beyond its length and shape may go in it.
+ */
+export function passwordDiagnostic(password: string, processEnv: NodeJS.ProcessEnv, startedAt: Date): string {
+  const shape = password === "" ? "empty" : /^[A-Z]{5}\d{4}[A-Z]$/.test(password) ? "pan-shaped" : "not-pan-shaped";
+  return [
+    `app=${processEnv.WEBSITE_SITE_NAME ?? "unknown"}`,
+    `instance=${(processEnv.WEBSITE_INSTANCE_ID ?? "unknown").slice(0, 8)}`,
+    `started=${startedAt.toISOString()}`,
+    `password=${shape}`,
+    `length=${password.length}`,
+  ].join(" ");
+}
+
+const PROCESS_STARTED = new Date(Date.now() - process.uptime() * 1000);
+
 function realDeps(userId: string, labelId: string): BrokerMailDeps {
   const fx = usdInrLookup();
   const owners = env.brokerOwnerAddresses;
+  // A PAN is upper-case letters and digits; this forgives case and stray spaces in the setting.
+  const password = env.growwPdfPassword.trim().toUpperCase();
   return {
     listLabelMessages: () => listMessageIdsWithLabel(labelId),
     internalDate: getMessageInternalDate,
@@ -153,12 +174,15 @@ function realDeps(userId: string, labelId: string): BrokerMailDeps {
     ownerAddresses: async () => [await getMailboxAddress(), ...owners],
     queue: queueStore(userId),
     indmoneyRows: () => indmoneyRows(userId),
-    importContractNote: (bytes) =>
-      runStatementImport(
-        // A PAN is upper-case letters and digits; this forgives case and stray spaces in the setting.
-        { userId, bytes, password: env.growwPdfPassword.trim().toUpperCase(), commit: true },
+    importContractNote: async (bytes) => {
+      const result = await runStatementImport(
+        { userId, bytes, password, commit: true },
         { parse: parseCasPdf, fetchExisting: fetchExistingLedger, commit: commitStatementImport, fx },
-      ),
+      );
+      const badPassword = result.status === 400 && result.body.code === "bad_password";
+      await recordSourceResult(PASSWORD_SOURCE, badPassword ? passwordDiagnostic(password, process.env, PROCESS_STARTED) : null);
+      return result;
+    },
     commit: (payload) => commitStatementImport(userId, payload),
     fx,
     now: () => new Date(),
