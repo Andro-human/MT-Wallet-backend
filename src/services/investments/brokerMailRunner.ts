@@ -195,13 +195,33 @@ function realDeps(userId: string, labelId: string): BrokerMailDeps {
  * token shows on the page instead of looking like a quiet week.
  */
 export async function runBrokerMailPickup(): Promise<void> {
-  if (!isGmailFullyAuthed() || !env.gmailTargetUserApiKey) return;
-  if (!(await claimLease("broker-email", LEASE_MS))) return;
-  try {
-    await pickup(env.gmailTargetUserApiKey);
-  } finally {
-    await releaseLease("broker-email").catch(() => console.error("[broker-mail] lease release failed"));
-  }
+  const started = await startBrokerMailPickup();
+  if (started.status === "started") await started.done;
+}
+
+export type PickupStart =
+  | { status: "started"; done: Promise<void> }
+  | { status: "busy" }
+  | { status: "not_set_up" };
+
+/**
+ * Claims the run and returns as soon as it is claimed, so a request can answer
+ * without waiting for a run that may take minutes. `done` never rejects.
+ */
+export async function startBrokerMailPickup(): Promise<PickupStart> {
+  const apiKey = env.gmailTargetUserApiKey;
+  if (!env.runScheduledJobs || !isGmailFullyAuthed() || !apiKey) return { status: "not_set_up" };
+  if (!(await claimLease("broker-email", LEASE_MS))) return { status: "busy" };
+  const done = pickup(apiKey)
+    .catch(() => console.error("[broker-mail] run failed"))
+    .finally(() => releaseLease("broker-email").catch(() => console.error("[broker-mail] lease release failed")));
+  return { status: "started", done };
+}
+
+/** The account whose Gmail the pickup reads; only it may start or retry runs. */
+export async function brokerMailOwnerId(): Promise<string | null> {
+  if (!env.gmailTargetUserApiKey) return null;
+  return (await getUserByApiKey(env.gmailTargetUserApiKey))?.id ?? null;
 }
 
 async function pickup(apiKey: string): Promise<void> {
