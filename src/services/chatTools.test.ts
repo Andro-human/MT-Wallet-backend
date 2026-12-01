@@ -351,11 +351,11 @@ test("filters: text also matches subscription, service and lending counterparty"
   const ledger = ledgerOf([txn("s", "2026-09-01", 299), txn("l", "2026-09-02", 800)], {
     subscriptionLinks: [{ subscription_id: "x", transaction_id: "s", amount: 299, kind: "charge", label: "YouTube Premium" }],
     enrichment: [
-      { transaction_id: "l", lending: { type: "lent", counterparty: "Muskan" }, budget_excluded: false, service_identity: null },
+      { transaction_id: "l", lending: { type: "lent", counterparty: "Alex" }, budget_excluded: false, service_identity: null },
     ],
   });
   assert.equal(summary(ledger, { filter: { text: "youtube" } }).total, 299);
-  assert.equal(summary(ledger, { filter: { text: "muskan" } }).total, 800);
+  assert.equal(summary(ledger, { filter: { text: "alex" } }).total, 800);
 });
 
 // ── search_transactions ───────────────────────────────────────────────────────
@@ -627,10 +627,10 @@ test("list_debts: repaid is what was linked back; over-repayment clamps; largest
     ],
     {
       enrichment: [
-        { transaction_id: "l1", lending: lent("Muskan"), budget_excluded: false, service_identity: null },
-        { transaction_id: "l2", lending: lent("muskan"), budget_excluded: false, service_identity: null },
-        { transaction_id: "l3", lending: lent("Raghav"), budget_excluded: false, service_identity: null },
-        { transaction_id: "back", lending: { type: "repayment", counterparty: "Muskan" }, budget_excluded: false, service_identity: null },
+        { transaction_id: "l1", lending: lent("Alex"), budget_excluded: false, service_identity: null },
+        { transaction_id: "l2", lending: lent("alex"), budget_excluded: false, service_identity: null },
+        { transaction_id: "l3", lending: lent("Sam"), budget_excluded: false, service_identity: null },
+        { transaction_id: "back", lending: { type: "repayment", counterparty: "Alex" }, budget_excluded: false, service_identity: null },
       ],
       refundLinks: [
         { id: "rl8", original_transaction_id: "l1", refund_transaction_id: "back", linked_amount: 400 },
@@ -639,10 +639,10 @@ test("list_debts: repaid is what was linked back; over-repayment clamps; largest
     },
   );
   const r = debts(ledger);
-  assert.deepEqual(r.people.map((p) => [p.name, p.outstanding]), [["Muskan", 3400], ["Raghav", 0]]);
+  assert.deepEqual(r.people.map((p) => [p.name, p.outstanding]), [["Alex", 3400], ["Sam", 0]]);
   assert.equal(r.total_lent, 4300);
   assert.equal(r.total_outstanding, 3400);
-  assert.equal(debts(ledger, "musk").people.length, 1);
+  assert.equal(debts(ledger, "ale").people.length, 1);
   assert.equal(debts(ledger, "nobody").people.length, 0);
 });
 
