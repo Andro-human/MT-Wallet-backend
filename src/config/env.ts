@@ -51,6 +51,10 @@ export const env = {
   port: parseInt(optionalEnv("PORT", "8080"), 10),
   nodeEnv: optionalEnv("NODE_ENV", "production"),
   isDev: optionalEnv("NODE_ENV", "production") === "development",
+  // WEBSITE_SITE_NAME is set on every Azure App Service: jobs stay on there whatever NODE_ENV says.
+  runScheduledJobs: process.env.RUN_SCHEDULED_JOBS
+    ? process.env.RUN_SCHEDULED_JOBS === "true"
+    : !!process.env.WEBSITE_SITE_NAME || optionalEnv("NODE_ENV", "production") !== "development",
 
   // Supabase
   supabaseUrl: requireEnv("SUPABASE_URL"),

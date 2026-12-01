@@ -130,6 +130,14 @@ async function main() {
     process.exit(1);
   });
 
+  // Everything below writes to the production database and Gmail state, and
+  // needs production-only secrets such as GROWW_PDF_PASSWORD. A dev server
+  // that runs it races Azure for the same work and fails what it claims.
+  if (!env.runScheduledJobs) {
+    console.log("[startup] Scheduled jobs are off (development). Set RUN_SCHEDULED_JOBS=true to run them here.");
+    return;
+  }
+
   // ── Gmail Pub/Sub watch lifecycle ──────────────────────────────────────────
   // Lease lasts max 7 days. Renew every 24h on a setInterval (cheap, idempotent).
   // First call on startup establishes the cursor if not already set; subsequent

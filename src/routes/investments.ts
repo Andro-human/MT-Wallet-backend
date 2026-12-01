@@ -7,7 +7,12 @@ import { commitStatementImport, fetchExistingLedger } from "../services/investme
 import { refreshMutualFundNavs } from "../services/investments/navRefresh.js";
 import { usdInrLookup } from "../services/investments/fx.js";
 import { refreshAlphaPrices, refreshNsePrices } from "../services/investments/stockPrices.js";
-import { runBrokerMailPickup } from "../services/investments/brokerMailRunner.js";
+import {
+  brokerMailOwnerId,
+  runBrokerMailPickup,
+  startBrokerMailPickup,
+  type PickupStart,
+} from "../services/investments/brokerMailRunner.js";
 import { supabase } from "../services/supabase.js";
 
 const router = Router();
@@ -135,6 +140,89 @@ router.post("/broker-mail/identity", async (req: Request, res: Response): Promis
   } catch {
     console.error("[investments] broker mail identity failed");
     if (!res.headersSent) res.status(500).json({ success: false, code: "server_error", error: "Could not save that." });
+  }
+});
+
+export interface BrokerMailActionDeps {
+  ownerId: () => Promise<string | null>;
+  start: () => Promise<PickupStart>;
+  /** Sets one failed email of this user back to pending; false when no such failed email exists. */
+  requeueFailed: (userId: string, queueId: string) => Promise<boolean>;
+}
+
+type ActionResult = { status: number; body: Record<string, unknown> };
+
+const STARTED: Record<PickupStart["status"], ActionResult> = {
+  started: { status: 202, body: { success: true, started: true } },
+  busy: { status: 409, body: { success: false, code: "busy", error: "A check is already running. It will finish within a few minutes." } },
+  not_set_up: { status: 503, body: { success: false, code: "not_set_up", error: "This backend does not read broker emails: Gmail is not connected, or scheduled jobs are off here." } },
+};
+
+const NOT_OWNER: ActionResult = {
+  status: 403,
+  body: { success: false, code: "not_owner", error: "Broker emails are read from another account's Gmail." },
+};
+
+export async function runBrokerMailNow(userId: string, deps: BrokerMailActionDeps): Promise<ActionResult> {
+  if ((await deps.ownerId()) !== userId) return NOT_OWNER;
+  return STARTED[(await deps.start()).status];
+}
+
+export async function retryBrokerMail(userId: string, queueId: string, deps: BrokerMailActionDeps): Promise<ActionResult> {
+  if ((await deps.ownerId()) !== userId) return NOT_OWNER;
+  if (!(await deps.requeueFailed(userId, queueId))) {
+    return { status: 404, body: { success: false, code: "not_failed", error: "That email is not marked failed. Reload and try again." } };
+  }
+  const started = await deps.start();
+  return { status: 202, body: { success: true, started: started.status === "started" } };
+}
+
+const brokerMailDeps: BrokerMailActionDeps = {
+  ownerId: brokerMailOwnerId,
+  start: startBrokerMailPickup,
+  requeueFailed: async (userId, queueId) => {
+    const { data, error } = await supabase
+      .from("broker_email_queue")
+      .update({ status: "pending", code: null, claimed_at: null, first_attempt_at: null, updated_at: new Date().toISOString() })
+      .eq("id", queueId)
+      .eq("user_id", userId)
+      .eq("status", "failed")
+      .select("id");
+    if (error) throw new Error(error.message);
+    return (data ?? []).length > 0;
+  },
+};
+
+/** Checks Gmail now instead of waiting for the 15-minute tick. */
+router.post("/broker-mail/run", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const user = await requireApiKey(req, res);
+    if (!user) return;
+    const result = await runBrokerMailNow(user.id, brokerMailDeps);
+    res.status(result.status).json(result.body);
+  } catch {
+    console.error("[investments] broker mail run request failed");
+    if (!res.headersSent) res.status(500).json({ success: false, code: "server_error", error: "Could not start a check." });
+  }
+});
+
+const RetryBody = z.object({ queue_id: z.string().uuid() });
+
+/** Retries one failed broker email, then checks Gmail. A run already in progress picks it up. */
+router.post("/broker-mail/retry", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const user = await requireApiKey(req, res);
+    if (!user) return;
+    const body = RetryBody.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ success: false, code: "invalid_request", error: "Send queue_id." });
+      return;
+    }
+    const result = await retryBrokerMail(user.id, body.data.queue_id, brokerMailDeps);
+    res.status(result.status).json(result.body);
+  } catch {
+    console.error("[investments] broker mail retry failed");
+    if (!res.headersSent) res.status(500).json({ success: false, code: "server_error", error: "Could not retry that email." });
   }
 });
 
