@@ -10,6 +10,7 @@ export interface ExistingLedgerRow {
   source_kind?: string;
   txn_type?: string;
   amount?: string | null;
+  match_key?: string | null;
 }
 
 /** Mirrors public.investment_source_rank: a higher rank replaces a lower one on the same key. */

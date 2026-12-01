@@ -7,6 +7,8 @@ import { commitStatementImport, fetchExistingLedger } from "../services/investme
 import { refreshMutualFundNavs } from "../services/investments/navRefresh.js";
 import { usdInrLookup } from "../services/investments/fx.js";
 import { refreshAlphaPrices, refreshNsePrices } from "../services/investments/stockPrices.js";
+import { runBrokerMailPickup } from "../services/investments/brokerMailRunner.js";
+import { supabase } from "../services/supabase.js";
 
 const router = Router();
 
@@ -69,5 +71,71 @@ function importHandler(commit: boolean) {
 
 router.post("/import/preview", importHandler(false));
 router.post("/import/commit", importHandler(true));
+
+const IdentityBody = z.object({
+  queue_id: z.string().uuid(),
+  identity_key: z.string().regex(/^ticker:[A-Z]+:[A-Z0-9.]+$/),
+});
+
+/**
+ * The owner names the US stock a broker email refers to, once per name.
+ * Later emails with the same name resolve from this row on the next run.
+ */
+router.post("/broker-mail/identity", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const user = await requireApiKey(req, res);
+    if (!user) return;
+    const body = IdentityBody.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ success: false, code: "invalid_request", error: "Send queue_id and identity_key." });
+      return;
+    }
+    const { data: asset } = await supabase
+      .from("assets")
+      .select("id")
+      .eq("user_id", user.id)
+      .eq("identity_key", body.data.identity_key)
+      .eq("asset_class", "us_stock")
+      .maybeSingle();
+    if (!asset) {
+      res.status(400).json({ success: false, code: "unknown_asset", error: "That stock is not among your US holdings." });
+      return;
+    }
+    const { data: row } = await supabase
+      .from("broker_email_queue")
+      .select("id, payload")
+      .eq("id", body.data.queue_id)
+      .eq("user_id", user.id)
+      .eq("status", "waiting")
+      .eq("code", "unknown_security")
+      .maybeSingle();
+    if (!row) {
+      res.status(404).json({ success: false, code: "not_waiting", error: "That email is not waiting for a stock." });
+      return;
+    }
+    const { data: changed, error } = await supabase
+      .from("broker_email_queue")
+      .update({
+        status: "pending",
+        code: null,
+        payload: { ...row.payload, identity_key: body.data.identity_key },
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", row.id)
+      .eq("status", "waiting")
+      .eq("code", "unknown_security")
+      .select("id");
+    if (error) throw new Error(error.message);
+    if (!changed || changed.length === 0) {
+      res.status(409).json({ success: false, code: "not_waiting", error: "That email changed while you were choosing. Reload and try again." });
+      return;
+    }
+    res.json({ success: true });
+    runBrokerMailPickup().catch(() => console.error("[investments] broker mail run after pick failed"));
+  } catch {
+    console.error("[investments] broker mail identity failed");
+    if (!res.headersSent) res.status(500).json({ success: false, code: "server_error", error: "Could not save that." });
+  }
+});
 
 export default router;
