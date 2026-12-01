@@ -4,11 +4,11 @@ import { OAuth2Client as PubsubVerifier } from "google-auth-library";
 import { env } from "../config/env.js";
 import { getGmailWatchState, updateGmailWatchState } from "./supabase.js";
 
-// Module-level caches. Both are safe to memoize for the process lifetime —
-// OAuth client is bound to env credentials, label ID is stable for the mailbox.
+// Module-level caches. All are safe to memoize for the process lifetime —
+// OAuth client is bound to env credentials, label IDs are stable for the mailbox.
 let cachedOAuthClient: OAuth2Client | null = null;
 let cachedGmailClient: gmail_v1.Gmail | null = null;
-let cachedLabelId: string | null = null;
+const cachedLabelIds = new Map<string, string>();
 const pubsubVerifier = new PubsubVerifier();
 
 function isGmailConfigured(): boolean {
@@ -57,18 +57,19 @@ export function getGmailClient(): gmail_v1.Gmail {
 }
 
 /**
- * Look up a Gmail label's ID by display name. Cached after first lookup.
+ * Look up a Gmail label's ID by display name, cached per name.
  * Throws if the label doesn't exist — create it in Gmail's UI first.
  */
 export async function getLabelIdByName(name: string): Promise<string> {
-  if (cachedLabelId) return cachedLabelId;
+  const cached = cachedLabelIds.get(name);
+  if (cached) return cached;
   const gmail = getGmailClient();
   const res = await gmail.users.labels.list({ userId: "me" });
   const label = res.data.labels?.find((l) => l.name === name);
   if (!label?.id) {
     throw new Error(`Gmail label "${name}" not found. Create it in Gmail's UI first.`);
   }
-  cachedLabelId = label.id;
+  cachedLabelIds.set(name, label.id);
   return label.id;
 }
 
