@@ -82,6 +82,7 @@ const defaultDeps: NavRefreshDeps = {
  */
 export async function refreshMutualFundNavs(
   deps: NavRefreshDeps = defaultDeps,
+  force = false,
 ): Promise<{ fetched: boolean; priced: number; missing: number }> {
   const funds = await deps.listFunds();
   if (funds.length === 0) return { fetched: false, priced: 0, missing: 0 };
@@ -89,7 +90,7 @@ export async function refreshMutualFundNavs(
   const priced = await deps.assetIdsWithAnyPrice(funds.map((fund) => fund.id));
   const lastSuccess = await deps.lastSuccess(AMFI_SOURCE);
   const fresh = lastSuccess !== null && deps.now().getTime() - lastSuccess.getTime() < REFRESH_INTERVAL_MS;
-  if (fresh && funds.every((fund) => priced.has(fund.id))) return { fetched: false, priced: 0, missing: 0 };
+  if (!force && fresh && funds.every((fund) => priced.has(fund.id))) return { fetched: false, priced: 0, missing: 0 };
 
   let navs: Map<string, AmfiNav>;
   try {

@@ -8,6 +8,7 @@ import { refreshMutualFundNavs } from "../services/investments/navRefresh.js";
 import { usdInrLookup } from "../services/investments/fx.js";
 import { refreshAlphaPrices, refreshNsePrices } from "../services/investments/stockPrices.js";
 import { refreshCryptoPrices } from "../services/investments/cryptoPrices.js";
+import { refreshAllPricesNow } from "../services/investments/priceRefresh.js";
 import {
   brokerMailOwnerId,
   runBrokerMailPickup,
@@ -198,7 +199,7 @@ const brokerMailDeps: BrokerMailActionDeps = {
   },
 };
 
-/** Checks Gmail now instead of waiting for the 15-minute tick. */
+/** Checks Gmail now instead of waiting for the 6-hourly run. */
 router.post("/broker-mail/run", async (req: Request, res: Response): Promise<void> => {
   try {
     const user = await requireApiKey(req, res);
@@ -208,6 +209,19 @@ router.post("/broker-mail/run", async (req: Request, res: Response): Promise<voi
   } catch {
     console.error("[investments] broker mail run request failed");
     if (!res.headersSent) res.status(500).json({ success: false, code: "server_error", error: "Could not start a check." });
+  }
+});
+
+/** Fetches prices now; answers once every source has finished or failed. */
+router.post("/prices/refresh", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const user = await requireApiKey(req, res);
+    if (!user) return;
+    const { failed } = await refreshAllPricesNow();
+    res.json({ success: true, failed });
+  } catch {
+    console.error("[investments] price refresh request failed");
+    if (!res.headersSent) res.status(500).json({ success: false, code: "server_error", error: "Could not refresh prices." });
   }
 });
 
