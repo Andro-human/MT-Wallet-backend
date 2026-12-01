@@ -94,12 +94,14 @@ export type Verified = { ok: true; broker: Broker; from: string } | { ok: false;
  */
 /**
  * Headers Google adds above its own Authentication-Results on SMTP delivery
- * (checked against real broker mail). Anything else above it means the
+ * (checked against real broker mail; Groww mail before 2026 also carries
+ * X-Google-Smtp-Source). Anything else above it means the
  * topmost result may have been written by someone other than Google.
  */
 const GOOGLE_TRACE_HEADERS = new Set([
   "delivered-to",
   "received",
+  "x-google-smtp-source",
   "x-received",
   "arc-seal",
   "arc-message-signature",

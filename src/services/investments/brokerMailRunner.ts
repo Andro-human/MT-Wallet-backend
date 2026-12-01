@@ -155,7 +155,8 @@ function realDeps(userId: string, labelId: string): BrokerMailDeps {
     indmoneyRows: () => indmoneyRows(userId),
     importContractNote: (bytes) =>
       runStatementImport(
-        { userId, bytes, password: env.growwPdfPassword, commit: true },
+        // A PAN is upper-case letters and digits; this forgives case and stray spaces in the setting.
+        { userId, bytes, password: env.growwPdfPassword.trim().toUpperCase(), commit: true },
         { parse: parseCasPdf, fetchExisting: fetchExistingLedger, commit: commitStatementImport, fx },
       ),
     commit: (payload) => commitStatementImport(userId, payload),
