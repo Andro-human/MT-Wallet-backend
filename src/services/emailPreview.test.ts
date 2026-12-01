@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { emailBodyPreview } from "./emailPreview.js";
 
 const HSBC_ALERT =
-  "This e-mail has been sent by The Hongkong and Shanghai Banking Corporation Limited, India Branch, 52/60, Mahatma Gandhi Road, Fort, Mumbai - 400 001. Customer service hotline numbers . Dear Customer, We’re writing to confirm that your HSBC Credit Card xx1586 was used for a transaction of INR 127.00 at ZEPTO MARKETPLACE PRIVATE on 20/10/26. Available limit: INR 385855.00 Amount due: INR 11145.00 If you did not make this transaction, please contact us promptly.";
+  "This e-mail has been sent by The Hongkong and Shanghai Banking Corporation Limited, India Branch, 52/60, Mahatma Gandhi Road, Fort, Mumbai - 400 001. Customer service hotline numbers . Dear Customer, We’re writing to confirm that your HSBC Credit Card xx2222 was used for a transaction of INR 127.00 at ZEPTO MARKETPLACE PRIVATE on 20/10/26. Available limit: INR 385855.00 Amount due: INR 11145.00 If you did not make this transaction, please contact us promptly.";
 
 const BOILERPLATE = "Please do not reply to this automated message. ".repeat(15);
 
