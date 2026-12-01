@@ -47,11 +47,12 @@ export async function commitStatementImport(
   userId: string,
   payload: NormalizedImport,
 ): Promise<{ import_id: string; added: number; skipped: number }> {
-  const { data, error } = await supabase.rpc("commit_statement_import", {
+  const fn = payload.replace_from ? "commit_statement_import_replacing" : "commit_statement_import";
+  const { data, error } = await supabase.rpc(fn, {
     p_user_id: userId,
     p_payload: payload,
   });
-  if (error) throw new Error(`commit_statement_import failed: ${error.message}`);
+  if (error) throw new Error(`${fn} failed: ${error.message}`);
   return data as { import_id: string; added: number; skipped: number };
 }
 
