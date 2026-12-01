@@ -29,7 +29,8 @@ export const FdBody = z
     rate: z.number().finite().positive().max(50),
     interest: z.enum(["cumulative", "simple", "payout"]),
     frequency: z.enum(["monthly", "quarterly", "half_yearly", "yearly"]).default("quarterly"),
-    day_basis: z.enum(["365", "actual"]).default("365"),
+    /** The bank's interest convention, a key the frontend defines (e.g. "kotak"). */
+    convention: z.string().regex(/^[a-z][a-z0-9_]{1,29}$/),
     on_maturity: z.enum(["pay", "renew_principal", "renew_all"]).default("pay"),
     renewed_from: z.string().uuid().optional(),
   })
@@ -169,7 +170,7 @@ export async function saveFd(userId: string, input: FdInput, store: ManualStore)
       rate: input.rate,
       interest: input.interest,
       frequency: input.frequency,
-      day_basis: input.day_basis,
+      convention: input.convention,
       on_maturity: input.on_maturity,
       renewed_from: input.renewed_from ?? null,
     },
