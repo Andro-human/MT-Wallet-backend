@@ -45,6 +45,7 @@ async function main() {
     investmentNavs,
     stockPrices,
     brokerMail,
+    cryptoPrices,
   ] = await Promise.all([
     import("express"),
     import("cors"),
@@ -64,6 +65,7 @@ async function main() {
     import("./services/investments/navRefresh.js"),
     import("./services/investments/stockPrices.js"),
     import("./services/investments/brokerMailRunner.js"),
+    import("./services/investments/cryptoPrices.js"),
   ]);
 
   console.log("[startup] All modules loaded successfully.");
@@ -212,6 +214,9 @@ async function main() {
     });
     stockPrices.refreshAlphaPrices().catch((err: Error) => {
       console.error("[investments] Alpha Vantage refresh failed:", err.message);
+    });
+    cryptoPrices.refreshCryptoPrices().catch((err: Error) => {
+      console.error("[investments] CoinDCX price refresh failed:", err.message);
     });
     brokerMail.runBrokerMailPickup().catch((err: Error) => {
       console.error("[investments] broker mail pickup failed:", err.message);
