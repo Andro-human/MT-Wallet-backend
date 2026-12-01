@@ -10,6 +10,7 @@ import {
 } from "../services/supabase.js";
 import { extractTransactionFields } from "../services/ai.js";
 import { requireApiKey } from "./apiKeyAuth.js";
+import { balanceOf } from "../services/balance.js";
 import { nullifyStringy } from "../services/sanitize.js";
 
 const router = Router();
@@ -37,6 +38,7 @@ const ManualFieldsSchema = z.object({
   direction: z.enum(["credit", "debit"]),
   merchant: z.string().nullable().optional(),
   account_last4: z.string().nullable().optional(),
+  available_balance: z.number().finite().nullable().optional(),
   bank_name: z.string().nullable().optional(),
   category_slug: z.string().nullable().optional(),
   transacted_at: z.string().datetime().optional(),
@@ -109,6 +111,7 @@ router.post(
             account_last4: null,
             bank_name: null,
             reference_id: null,
+            available_balance: null,
             category_slug: null,
           },
           ai_model: null,
@@ -148,6 +151,7 @@ router.post(
       account_last4: nullifyStringy(fields.account_last4),
       bank_name: nullifyStringy(fields.bank_name),
       reference_id: null,
+      available_balance: balanceOf(fields.available_balance),
       raw_sms: sms.body,
       sms_id: smsId,
       sms_sender: sms.sender,

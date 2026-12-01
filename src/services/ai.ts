@@ -40,6 +40,11 @@ const TransactionOutputSchema = z.object({
     .optional()
     .describe("Last 4 digits of card/account number"),
   bank_name: z.string().nullable().optional().describe("Bank name"),
+  available_balance: z
+    .number()
+    .nullable()
+    .optional()
+    .describe("Balance stated after this transaction: a bank account's available balance (Avl Bal / Aval Bal / A/c Bal / Bal), or a credit card's available limit (Avl Limit). Never the amount due, outstanding or total due. Negative when marked DR (overdrawn). Null when not stated."),
   reference_id: z
     .string()
     .nullable()
@@ -97,6 +102,10 @@ const ExtractedFieldsSchema = z.object({
     .string()
     .nullable()
     .describe("Per-transaction bank ref (UPI Ref / RRN / Txn ID / IMPS Ref). Null if only a mandate / Standing Instruction / order / customer ID is present."),
+  available_balance: z
+    .number()
+    .nullable()
+    .describe("Balance stated after this transaction: a bank account's available balance (Avl Bal / Aval Bal / A/c Bal / Bal), or a credit card's available limit (Avl Limit). Never the amount due, outstanding or total due. Negative when marked DR (overdrawn). Null when not stated."),
   category_slug: z
     .string()
     .nullable()
@@ -429,6 +438,8 @@ Return null for any field not clearly stated. Don't guess or infer.
 
 amount trap: "Available Balance" / "Avl Limit" are balance, NOT the transaction amount.
 
+available_balance: the balance after this transaction — a bank account's "Avl/Aval Bal", or a card's "Avl Limit". Never "due" / "outstanding" / "total due". Negative if marked DR. Null if absent.
+
 category_slug: best fit from [${categoryList}]. Use "other" only when nothing else fits.
 
 Output one object per input, same order. Copy sms_id EXACTLY.`;
@@ -494,6 +505,8 @@ export async function extractTransactionFields(
 Return null for any field not clearly stated. Don't guess or infer.
 
 amount trap: "Available Balance" / "Avl Limit" are balance, NOT the transaction amount.
+
+available_balance: the balance after this transaction — a bank account's "Avl/Aval Bal", or a card's "Avl Limit". Never "due" / "outstanding" / "total due". Negative if marked DR. Null if absent.
 
 category_slug: best fit from [${categoryList}]. Use "other" only when nothing else fits.`;
 
@@ -656,6 +669,7 @@ export async function parseAndCategorize(
       account_last4: ex.account_last4,
       bank_name: ex.bank_name,
       reference_id: ex.reference_id,
+      available_balance: ex.available_balance,
       category_slug: ex.category_slug,
     };
   });
