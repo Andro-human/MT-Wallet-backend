@@ -218,7 +218,7 @@ async function main() {
     cryptoPrices.refreshCryptoPrices().catch((err: Error) => {
       console.error("[investments] CoinDCX price refresh failed:", err.message);
     });
-    brokerMail.runBrokerMailPickup().catch((err: Error) => {
+    brokerMail.runScheduledBrokerMailPickup().catch((err: Error) => {
       console.error("[investments] broker mail pickup failed:", err.message);
     });
   };

@@ -13,11 +13,19 @@ import { runBrokerMail, type BrokerMailDeps, type QueuePatch, type QueueRow, typ
 import { parseCasPdf } from "./casParse.js";
 import { usdInrLookup } from "./fx.js";
 import { runStatementImport } from "./importService.js";
-import { claimLease, commitStatementImport, fetchExistingLedger, recordSourceResult, releaseLease } from "./store.js";
+import {
+  claimLease,
+  commitStatementImport,
+  fetchExistingLedger,
+  getSourceStatuses,
+  recordSourceResult,
+  releaseLease,
+} from "./store.js";
 
 const SOURCE = "gmail-broker";
 const PASSWORD_SOURCE = "gmail-broker-password";
 const LEASE_MS = 10 * 60 * 1000;
+const SCHEDULED_EVERY_MS = 6 * 60 * 60 * 1000;
 const PAGE = 1000;
 
 /** Supabase returns at most 1000 rows per request. */
@@ -190,13 +198,28 @@ function realDeps(userId: string, labelId: string): BrokerMailDeps {
 }
 
 /**
- * Runs on the 15-minute tick. Skips quietly until Gmail and the label are set
- * up; once the label exists, every run records success or failure so a dead
- * token shows on the page instead of looking like a quiet week.
+ * Skips quietly until Gmail and the label are set up; once the label exists,
+ * every run records success or failure so a dead token shows on the page
+ * instead of looking like a quiet week.
  */
 export async function runBrokerMailPickup(): Promise<void> {
   const started = await startBrokerMailPickup();
   if (started.status === "started") await started.done;
+}
+
+/** The timer's run: only when the last attempt is over 6 hours old ("Check now" runs at once). */
+export async function runScheduledBrokerMailPickup(
+  deps: { statuses: typeof getSourceStatuses; run: () => Promise<void>; now: () => Date } = {
+    statuses: getSourceStatuses,
+    run: runBrokerMailPickup,
+    now: () => new Date(),
+  },
+): Promise<boolean> {
+  const [status] = (await deps.statuses(SOURCE)).filter((s) => s.source === SOURCE);
+  const lastTry = Math.max(status?.lastSuccess?.getTime() ?? 0, status?.lastError?.getTime() ?? 0);
+  if (deps.now().getTime() - lastTry < SCHEDULED_EVERY_MS) return false;
+  await deps.run();
+  return true;
 }
 
 export type PickupStart =

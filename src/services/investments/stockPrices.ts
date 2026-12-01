@@ -86,7 +86,7 @@ const nseDefaults: NseDeps = {
  * price yet and nothing was tried in the last hour. The hour keeps an ISIN
  * NSE does not list from causing a download every tick.
  */
-export async function refreshNsePrices(deps: NseDeps = nseDefaults): Promise<{ fetched: boolean; priced: number; missing: number }> {
+export async function refreshNsePrices(deps: NseDeps = nseDefaults, force = false): Promise<{ fetched: boolean; priced: number; missing: number }> {
   const assets = (await deps.listAssets("nse")).filter((a) => a.isin);
   if (assets.length === 0) return { fetched: false, priced: 0, missing: 0 };
   const now = deps.now();
@@ -95,7 +95,7 @@ export async function refreshNsePrices(deps: NseDeps = nseDefaults): Promise<{ f
   const priced = await deps.assetIdsWithAnyPrice(assets.map((a) => a.id));
   const stale = ageMs(now, status?.lastSuccess ?? null) > 6 * HOUR_MS;
   const unpricedDue = assets.some((a) => !priced.has(a.id)) && lastTry > HOUR_MS;
-  if (!stale && !unpricedDue) return { fetched: false, priced: 0, missing: 0 };
+  if (!force && !stale && !unpricedDue) return { fetched: false, priced: 0, missing: 0 };
 
   let prices: Map<string, NsePrice>;
   try {
@@ -269,11 +269,11 @@ const fxDefaults: FxRefreshDeps = {
 };
 
 /** Keeps the last two weeks of published USD/INR rates, refreshed every 6 hours. */
-export async function refreshUsdInr(deps: FxRefreshDeps = fxDefaults): Promise<{ fetched: boolean; saved: number }> {
+export async function refreshUsdInr(deps: FxRefreshDeps = fxDefaults, force = false): Promise<{ fetched: boolean; saved: number }> {
   if (!(await deps.hasUsdAssets())) return { fetched: false, saved: 0 };
   const now = deps.now();
   const [status] = (await deps.statuses("frankfurter")).filter((s) => s.source === "frankfurter");
-  if (ageMs(now, status?.lastSuccess ?? null) < 6 * HOUR_MS) return { fetched: false, saved: 0 };
+  if (!force && ageMs(now, status?.lastSuccess ?? null) < 6 * HOUR_MS) return { fetched: false, saved: 0 };
   try {
     const published = await deps.fetchRange(isoDay(new Date(now.getTime() - 14 * DAY_MS)), isoDay(now));
     await deps.save(
