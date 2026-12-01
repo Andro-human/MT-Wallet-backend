@@ -145,7 +145,10 @@ export function verifySender(headers: MailHeader[], ownerAddresses: string[]): V
 
 export function classify(broker: Broker, subject: string): MailKind {
   const s = decodeWords(subject).trim();
-  if (broker === "groww") return /^Report: Contract Note \| \d{2}-\d{2}-\d{4}$/.test(s) ? "groww_contract_note" : "other";
+  // "Contract Note for dd-mm-yyyy" until mid-2024, then "Report: Contract Note | dd-mm-yyyy".
+  if (broker === "groww") {
+    return /^(?:Report: Contract Note \||Contract Note for) \d{2}-\d{2}-\d{4}$/.test(s) ? "groww_contract_note" : "other";
+  }
   if (/^(BUY|SELL) order of .+ is successful$/.test(s)) return "indmoney_order";
   if (/Dividend Received: \$[\d,]+(?:\.\d+)? from .+/.test(s)) return "indmoney_dividend";
   return "other";
