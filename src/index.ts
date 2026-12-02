@@ -48,6 +48,7 @@ async function main() {
     cryptoPrices,
     fundPeers,
     benchmarks,
+    cdslNavs,
   ] = await Promise.all([
     import("express"),
     import("cors"),
@@ -70,6 +71,7 @@ async function main() {
     import("./services/investments/cryptoPrices.js"),
     import("./services/investments/fundPeers.js"),
     import("./services/investments/benchmarks.js"),
+    import("./services/investments/cdslNavs.js"),
   ]);
 
   console.log("[startup] All modules loaded successfully.");
@@ -230,6 +232,9 @@ async function main() {
     });
     benchmarks.runScheduledBenchmarks().catch((err: Error) => {
       console.error("[investments] benchmark refresh failed:", err.message);
+    });
+    cdslNavs.fillCdslNavs().catch((err: Error) => {
+      console.error("[investments] CDSL NAV lookup failed:", err.message);
     });
   };
   setTimeout(refreshNavs, 10_000).unref();
