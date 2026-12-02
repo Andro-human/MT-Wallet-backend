@@ -187,7 +187,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function sanitizeErrorMessage(error: unknown): string {
+export function sanitizeErrorMessage(error: unknown): string {
   const msg = error instanceof Error ? error.message : "Unknown error";
   return msg
     .replace(/AIza[0-9A-Za-z\-_]{20,}/g, "[REDACTED_GOOGLE_KEY]")
