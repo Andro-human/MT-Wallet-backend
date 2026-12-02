@@ -84,6 +84,20 @@ export function heldMonths(rows: LedgerUnits[], lastMonth: string): Map<string, 
   return out;
 }
 
+/**
+ * Ledger rows plus each asset's CDSL movements dated after its latest ledger
+ * row (all of them when it has none), so a fund bought since the last CAS has
+ * its months priced. Only the months matter here, never the unit totals.
+ */
+export function withDepositoryUnits(ledger: LedgerUnits[], depository: LedgerUnits[]): LedgerUnits[] {
+  const lastLedger = new Map<string, string>();
+  for (const r of ledger) {
+    const seen = lastLedger.get(r.asset_id);
+    if (!seen || r.txn_date > seen) lastLedger.set(r.asset_id, r.txn_date);
+  }
+  return [...ledger, ...depository.filter((r) => r.txn_date > (lastLedger.get(r.asset_id) ?? ""))];
+}
+
 /** The last point inside each month, from a series in any order. */
 export function lastInMonth(series: PricePoint[], months: string[]): Map<string, PricePoint> {
   const wanted = new Set(months);
@@ -254,6 +268,8 @@ export interface BackfillPlan {
 export interface BackfillDeps {
   listAssets: () => Promise<HistoryAsset[]>;
   ledger: (assetIds: string[]) => Promise<LedgerUnits[]>;
+  /** CDSL movements of these assets, as ledger-shaped rows. */
+  depository?: (assetIds: string[]) => Promise<LedgerUnits[]>;
   existingPriceDates: (assetIds: string[]) => Promise<{ asset_id: string; price_date: string }[]>;
   mfapi: (amfiCode: string) => Promise<PricePoint[]>;
   yahoo: (symbol: string, from: string, currency: string) => Promise<PricePoint[]>;
@@ -270,7 +286,7 @@ export async function planBackfill(deps: BackfillDeps, today: string, onlyAssetI
     (a) => (BACKFILL_CLASSES as readonly string[]).includes(a.asset_class) && (!onlyAssetIds || onlyAssetIds.includes(a.id)),
   );
   const ids = assets.map((a) => a.id);
-  const held = heldMonths(await deps.ledger(ids), lastMonth);
+  const held = heldMonths(withDepositoryUnits(await deps.ledger(ids), (await deps.depository?.(ids)) ?? []), lastMonth);
   const pricedMonths = new Map<string, Set<string>>();
   for (const r of await deps.existingPriceDates(ids)) {
     if (!pricesItsMonth(r.price_date)) continue;
@@ -391,6 +407,25 @@ export const liveBackfillDeps = (log: (line: string) => void, userId?: string): 
     pageAll<LedgerUnits>((from) =>
       supabase.from("asset_transactions").select("asset_id, txn_date, units").in("asset_id", ids).order("id").range(from, from + PAGE - 1),
     ),
+  depository: async (ids) => {
+    const funds = await pageAll<{ id: string; user_id: string; isin: string }>((from) =>
+      supabase.from("assets").select("id, user_id, isin").in("id", ids).eq("asset_class", "mutual_fund").not("isin", "is", null).order("id").range(from, from + PAGE - 1),
+    );
+    if (funds.length === 0) return [];
+    const assetOf = new Map(funds.map((f) => [`${f.user_id}|${f.isin}`, f.id]));
+    const rows = await pageAll<{ user_id: string; isin: string; txn_date: string; units: string }>((from) =>
+      supabase
+        .from("depository_movements")
+        .select("user_id, isin, txn_date, units")
+        .in("isin", [...new Set(funds.map((f) => f.isin))])
+        .order("id")
+        .range(from, from + PAGE - 1),
+    );
+    return rows.flatMap((r) => {
+      const assetId = assetOf.get(`${r.user_id}|${r.isin}`);
+      return assetId ? [{ asset_id: assetId, txn_date: r.txn_date, units: r.units }] : [];
+    });
+  },
   existingPriceDates: (ids) =>
     pageAll<{ asset_id: string; price_date: string }>((from) =>
       supabase.from("asset_prices").select("asset_id, price_date").in("asset_id", ids).order("asset_id").order("price_date").range(from, from + PAGE - 1),

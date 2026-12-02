@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accountRef, normalizeCdsl, type ParsedCdsl } from "./cdslStatement.js";
+import { accountRef, movementKind, normalizeCdsl, type ParsedCdsl } from "./cdslStatement.js";
 import type { PdfItem } from "./contractNote.js";
 
 const PAN = "ABCDE1234F";
@@ -10,10 +10,12 @@ const FUND_B = "INF000B01BB2";
 
 const item = (page: number, y: number, x: number, str: string, width = 30): PdfItem => ({ page, x, y, width, str });
 
-function row(page: number, y: number, r: { isin?: string; op?: string; cr?: string; dr?: string; cl: string }): PdfItem[] {
+function row(page: number, y: number, r: { isin?: string; op?: string; cr?: string; dr?: string; cl: string; desc?: string[] }): PdfItem[] {
+  const desc = r.desc ?? (r.dr ? ["NSEDR"] : ["BSECH-CR IN000001", "SETT 2026000000001"]);
   return [
     ...(r.isin ? [item(page, y, 22, r.isin)] : []),
-    item(page, y, 222, "12 00000001C001", 60),
+    item(page, y, 222, r.dr ? "CM:M00001" : "12 00000001C001", 60),
+    ...desc.map((text, i) => item(page, y - 8 * (i + 1), 222, text, 60)),
     item(page, y, 316, "05-10-2026"),
     ...(r.op ? [item(page, y, 370, r.op)] : []),
     item(page, y, 420, r.cr ?? "--", r.cr ? 30 : 8),
@@ -72,6 +74,7 @@ test("movements chain across rows and pages and match the holdings list", () => 
       [FUND_B, "-20", "0", "2026-10-05"],
     ],
   );
+  assert.deepEqual(s?.movements.map((m) => m.kind), ["settlement_credit", "settlement_credit", "redemption"]);
   assert.deepEqual(s?.holdings.map((h) => [h.isin, h.units, h.security_type]), [[FUND_A, "160.5", "mutual_fund"]]);
 });
 
@@ -102,4 +105,17 @@ test("refusal messages never quote the statement", () => {
   const broken = statement([{ page: 1, y: 600, r: { isin: FUND_A, op: "100.000", cr: "50.500", cl: "151.000" } }]);
   const { message } = normalizeCdsl(parsed(), broken, "secret", PAN).refusals[0];
   assert.ok(!message.includes(FUND_A) && !message.includes("151"));
+});
+
+test("only exchange settlement credits and redemptions are costed kinds", () => {
+  assert.equal(movementKind(5n, ["12 00000001C001", "NSCCL-CR IN000001", "SETT 2026000000001"]), "settlement_credit");
+  assert.equal(movementKind(5n, ["00000001", "INITIAL PUBLIC", "OFFERING", "CREDIT"]), "other");
+  assert.equal(movementKind(5n, ["12 00000001C001", "BONUS CREDIT"]), "other");
+  assert.equal(movementKind(-5n, ["CM:M00001", "NSEDR"]), "redemption");
+  assert.equal(movementKind(-5n, ["12 00000001C001", "INTER DEPOSITORY TRANSFER"]), "other");
+  assert.equal(movementKind(-5n, ["BSECH-CR IN000001", "SETT 2026000000001"]), "other");
+
+  const transferIn = statement([{ page: 1, y: 600, r: { isin: FUND_A, op: "100.000", cr: "60.500", cl: "160.500", desc: ["OFF MARKET CREDIT"] } }]);
+  const { statement: s } = normalizeCdsl(parsed(), transferIn, "secret", PAN);
+  assert.deepEqual(s?.movements.map((m) => m.kind), ["other"]);
 });

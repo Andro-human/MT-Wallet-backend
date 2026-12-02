@@ -11,6 +11,7 @@ import { refreshAlphaPrices, refreshNsePrices } from "../services/investments/st
 import { refreshCryptoPrices } from "../services/investments/cryptoPrices.js";
 import { refreshAllPricesNow } from "../services/investments/priceRefresh.js";
 import { backfillAfterImport } from "../services/investments/priceBackfill.js";
+import { fillCdslNavs } from "../services/investments/cdslNavs.js";
 import { runFundPeersIfMissing } from "../services/investments/fundPeers.js";
 import { runScheduledBenchmarks } from "../services/investments/benchmarks.js";
 import {
@@ -78,6 +79,7 @@ function importHandler(commit: boolean) {
         refreshAlphaPrices().catch(report("Alpha Vantage refresh"));
         refreshCryptoPrices(undefined, true).catch(report("CoinDCX price refresh"));
         backfillAfterImport(user.id).catch(report("price backfill"));
+        fillCdslNavs().catch(report("CDSL NAV lookup"));
         runFundPeersIfMissing().catch(report("fund peers"));
         runScheduledBenchmarks(true).catch(report("benchmark refresh"));
       }
