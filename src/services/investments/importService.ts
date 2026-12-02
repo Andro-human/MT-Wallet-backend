@@ -187,12 +187,19 @@ async function runCdslImport(
   deps: ImportDeps,
 ): Promise<ImportResult> {
   if (!deps.accountSecret) return failure("unsupported", "CDSL statements cannot be read on this server.");
-  const { statement, refusals } = normalizeCdsl(file.cdsl, file.items, deps.accountSecret, input.ownerPan);
+  let normalized: ReturnType<typeof normalizeCdsl>;
+  try {
+    normalized = normalizeCdsl(file.cdsl, file.items, deps.accountSecret, input.ownerPan);
+  } catch {
+    return failure("unreadable", "The statement has values that could not be read.");
+  }
+  const { statement, refusals } = normalized;
   if (!statement) return failure(refusals[0].code, refusals[0].message);
   if (input.commit) {
     if (!deps.commitCdsl) return failure("unsupported", "CDSL statements cannot be stored on this server.");
     const { import_id } = await deps.commitCdsl(input.userId, statement);
-    return { status: 200, body: { success: true, import_id, added: statement.movements.length, skipped: 0, upgraded: 0 } };
+    const written = statement.movements.length + statement.holdings.length;
+    return { status: 200, body: { success: true, import_id, added: written, skipped: 0, upgraded: 0 } };
   }
   const label = new Map(statement.accounts.map((a) => [a.account_ref, a.label]));
   return {

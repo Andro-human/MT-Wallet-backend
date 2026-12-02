@@ -122,3 +122,19 @@ test("only exchange settlement credits and redemptions are costed kinds", () => 
   const { statement: s } = normalizeCdsl(parsed(), transferIn, "secret", PAN);
   assert.deepEqual(s?.movements.map((m) => m.kind), ["other"]);
 });
+
+test("a changed layout is refused rather than read as a month with no movements", () => {
+  const renamed = statement([ROWS[0]]).map((i) => (i.str === "Cl. Bal" ? { ...i, str: "Closing Bal" } : i));
+  assert.equal(normalizeCdsl(parsed(), renamed, "secret", PAN).refusals[0]?.code, "unreadable");
+  const retitled = statement([ROWS[0]]).map((i) =>
+    i.str.startsWith("STATEMENT OF TRANSACTIONS") ? { ...i, str: "TRANSACTIONS DURING 01-10-2026 TO 31-10-2026" } : i,
+  );
+  assert.equal(normalizeCdsl(parsed(), retitled, "secret", PAN).refusals[0]?.code, "unreadable");
+});
+
+test("a month with no transactions section still reads, with no movements", () => {
+  const quiet = [item(1, 720, 300, "BO ID :"), item(1, 720, 380, BO_ID), item(2, 300, 100, "HOLDING STATEMENT AS ON 31-10-2026", 200)];
+  const { statement: s, refusals } = normalizeCdsl(parsed(), quiet, "secret", PAN);
+  assert.deepEqual(refusals, []);
+  assert.deepEqual(s?.movements, []);
+});

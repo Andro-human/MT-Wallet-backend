@@ -443,7 +443,8 @@ const microUnits = (v: string) => {
  * one stored email row (same asset and side, a day either side, shares
  * within 1e-6, nearest first) and takes that row's key. The commit then
  * replaces the email row instead of adding a second copy. Pairing is one to
- * one, so two identical buys on a day stay two trades. Where the email
+ * one, so two identical buys on a day stay two trades, and a trade an earlier
+ * export already stored is not paired again. Where the email
  * inferred a commission and the report has none, a zero fee row is added so
  * the email's commission is replaced too.
  */
@@ -457,9 +458,11 @@ export function adoptEmailMatchKeys(transactions: NormalizedTransaction[], store
   };
   const used = new Set<string>();
   const rekeyed = new Map<string, string>();
+  const alreadyStored = new Set(stored.map((r) => r.source_key));
 
   const out = transactions.map((t) => {
     if ((t.txn_type !== "buy" && t.txn_type !== "sell") || !t.units || !t.match_key) return t;
+    if (alreadyStored.has(t.source_key)) return t;
     const hit = emails
       .filter((e) => !used.has(e.source_key) && e.identity_key === t.identity_key && e.txn_type === t.txn_type && e.units
         && days(e.txn_date, t.txn_date) <= 1 && gap(e.units, t.units!) <= 1n)

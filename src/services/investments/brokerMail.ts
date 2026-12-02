@@ -15,8 +15,6 @@ const SENDERS: Record<string, Sender> = {
   "donotreply@camsonline.com": "cams",
   "ecas@cdslstatement.com": "cdsl",
 };
-/** Statement senders must also carry a passing DKIM signature of their own domain that covers To. */
-const STATEMENT_SENDERS = new Set<Sender>(["cams", "cdsl"]);
 /** DMARC domains Google may report for those senders (it reports the organisational domain for some INDmoney mail). */
 const DMARC_DOMAINS = new Set(["groww.in", "indmoney.com", "transactions.indmoney.com", "camsonline.com", "cdslstatement.com"]);
 
@@ -139,7 +137,7 @@ export function verifySender(headers: MailHeader[], ownerAddresses: string[]): V
   if (!sender) return { ok: false, code: "unknown_sender" };
   const domain = from[0].split("@")[1];
   if (domain !== dmarcFrom && !domain.endsWith(`.${dmarcFrom}`)) return { ok: false, code: "dmarc_unaligned" };
-  if (STATEMENT_SENDERS.has(sender) && !signedByDomainOverTo(headers.slice(at + 1), clauses, domain)) {
+  if (!signedByDomainOverTo(headers.slice(at + 1), clauses, domain)) {
     return { ok: false, code: "dkim_unaligned" };
   }
 

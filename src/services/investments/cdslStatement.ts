@@ -125,7 +125,11 @@ export function movementKind(units: bigint, text: string[]): MovementKind {
   return "other";
 }
 
-/** Rows of every "statement of transactions" section, by right edge against the header's columns. */
+/**
+ * Rows of every "statement of transactions" section, by right edge against the header's columns.
+ * Null when the layout is not the one this reads: a section without its column header, or a
+ * column header outside any section. Either would otherwise read as a month with no movements.
+ */
 function readMovements(items: PdfItem[]): RawRow[] | null {
   const rows: RawRow[] = [];
   const loose: { page: number; y: number; text: string[] }[] = [];
@@ -133,6 +137,11 @@ function readMovements(items: PdfItem[]): RawRow[] | null {
   let inSection = false;
   let cols: Columns | null = null;
   let isin: string | null = null;
+  const closeSection = () => {
+    const headerless = inSection && !cols;
+    inSection = false;
+    return headerless;
+  };
   for (const line of toLines(items)) {
     const texts = line.items.map((i) => i.str);
     const joined = texts.join(" ");
@@ -141,19 +150,24 @@ function readMovements(items: PdfItem[]): RawRow[] | null {
       if (id) boId = id;
     }
     if (joined.includes("STATEMENT OF TRANSACTIONS FOR THE PERIOD")) {
+      if (closeSection()) return null;
       inSection = true;
       cols = null;
       isin = null;
       continue;
     }
     if (joined.includes("HOLDING STATEMENT AS ON")) {
-      inSection = false;
+      if (closeSection()) return null;
       continue;
     }
-    if (!inSection) continue;
     const at = (label: string) => line.items.find((i) => i.str === label)?.x;
     const [date, op, credit, debit, closing, duty] = [at("Date"), at("Op. Bal"), at("Credit"), at("Debit"), at("Cl. Bal"), at("Duty")];
-    if (date !== undefined && op !== undefined && credit !== undefined && debit !== undefined && closing !== undefined && duty !== undefined) {
+    const isHeader = date !== undefined && op !== undefined && credit !== undefined && debit !== undefined && closing !== undefined && duty !== undefined;
+    if (!inSection) {
+      if (isHeader) return null;
+      continue;
+    }
+    if (isHeader) {
       cols = { security: at("Security") ?? date - 185, date, credit, debit, closing, duty };
       continue;
     }
@@ -203,7 +217,7 @@ function readMovements(items: PdfItem[]): RawRow[] | null {
     }
     if (nearest && Math.abs(nearest.y - l.y) <= DESCRIPTION_REACH) nearest.text.push(...l.text);
   }
-  return rows;
+  return closeSection() ? null : rows;
 }
 
 /**

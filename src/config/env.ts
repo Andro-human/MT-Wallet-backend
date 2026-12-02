@@ -59,6 +59,8 @@ export const env = {
   // Supabase
   supabaseUrl: requireEnv("SUPABASE_URL"),
   supabaseServiceRoleKey: requireEnv("SUPABASE_SERVICE_ROLE_KEY"),
+  /** Keys demat account references. Changing it orphans every stored CDSL statement until each is read again. */
+  cdslAccountSecret: process.env.CDSL_ACCOUNT_SECRET,
 
   // Google AI (Gemini) - primary provider
   googleApiKey: requireEnv("GOOGLE_GENERATIVE_AI_API_KEY"),

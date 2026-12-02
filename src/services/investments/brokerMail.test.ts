@@ -19,6 +19,7 @@ const results = (dmarc: string) =>
 const headers = (over: Partial<Record<string, string>> = {}, extra: MailHeader[] = []): MailHeader[] => [
   ...extra,
   { name: "Authentication-Results", value: over.ar ?? results("dmarc=pass (p=QUARANTINE sp=QUARANTINE dis=NONE) header.from=transactions.indmoney.com") },
+  { name: "DKIM-Signature", value: over.sig ?? "v=1; d=transactions.indmoney.com; s=s1; h=from:to:subject:date; b=x" },
   { name: "From", value: over.from ?? "'Transactions INDmoney' <transactions@transactions.indmoney.com>" },
   { name: "To", value: over.to ?? "ownername@gmail.com" },
   { name: "Subject", value: over.subject ?? "BUY order of Acme Corp for $244.51 is successful" },
@@ -36,12 +37,18 @@ test("Google reporting the organisational domain still aligns with the sender", 
 test("a Groww email is verified against groww.in", () => {
   const v = verifySender(
     headers({
-      ar: "mx.google.com; dkim=pass header.i=@groww.in; dmarc=pass (p=QUARANTINE) header.from=groww.in",
+      ar: "mx.google.com; dkim=pass header.i=@groww.in header.s=g1; dmarc=pass (p=QUARANTINE) header.from=groww.in",
+      sig: "v=1; d=groww.in; s=g1; h=From:To:Subject; b=x",
       from: "Groww <noreply@groww.in>",
     }),
     OWNER,
   );
   assert.deepEqual(v, { ok: true, sender: "groww", from: "noreply@groww.in" });
+});
+
+test("a broker email whose DKIM signature does not cover To is refused", () => {
+  const v = verifySender(headers({ sig: "v=1; d=transactions.indmoney.com; s=s1; h=from:subject:date; b=x" }), OWNER);
+  assert.deepEqual(v, { ok: false, code: "dkim_unaligned" });
 });
 
 test("only the topmost Authentication-Results counts, and it must be Google's", () => {

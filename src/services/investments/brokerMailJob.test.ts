@@ -115,6 +115,12 @@ test("two identical buys on one day pair one to one with two email rows", () => 
   assert.deepEqual(one.map((t) => t.match_key), [emailRow("a").match_key, exportTrade(1).match_key]);
 });
 
+test("a trade an earlier export stored leaves a later email for the repeat trade", () => {
+  const storedExport = { ...emailRow("a"), source_key: "x|0", source_kind: "indmoney_trades" };
+  const out = adoptEmailMatchKeys([exportTrade(0), exportTrade(1)], [storedExport, emailRow("b")]);
+  assert.deepEqual(out.map((t) => t.match_key), [exportTrade(0).match_key, emailRow("b").match_key]);
+});
+
 test("an email commission the export does not have is replaced by a zero fee", () => {
   const emailFee = { ...emailRow("a"), source_key: "indmoney-email|a|commission", txn_type: "fee", units: null, match_key: `${emailRow("a").match_key}|commission` };
   const out = adoptEmailMatchKeys([exportTrade(0)], [emailRow("a"), emailFee]);
@@ -138,7 +144,8 @@ test("an export trade takes the email row's match_key so it replaces it", () => 
 const growwMail = (over: Partial<FetchedMail> = {}): FetchedMail => ({
   internalDate: new Date("2026-08-13T14:19:30Z"),
   headers: [
-    { name: "Authentication-Results", value: "mx.google.com; dkim=pass header.i=@groww.in; dmarc=pass (p=QUARANTINE) header.from=groww.in" },
+    { name: "Authentication-Results", value: "mx.google.com; dkim=pass header.i=@groww.in header.s=g1; dmarc=pass (p=QUARANTINE) header.from=groww.in" },
+    { name: "DKIM-Signature", value: "v=1; d=groww.in; s=g1; h=From:To:Subject; b=x" },
     { name: "From", value: "Groww <noreply@groww.in>" },
     { name: "To", value: "owner@gmail.com" },
     { name: "Subject", value: "Report: Contract Note | 13-08-2026" },
@@ -244,7 +251,8 @@ test("a transient failure returns the row to pending, and a day later it is fail
 const indmoneyMail = (subject: string, html: string): FetchedMail => ({
   internalDate: new Date("2026-05-11T19:39:10Z"),
   headers: [
-    { name: "Authentication-Results", value: "mx.google.com; dmarc=pass header.from=transactions.indmoney.com" },
+    { name: "Authentication-Results", value: "mx.google.com; dkim=pass header.i=@transactions.indmoney.com header.s=s1; dmarc=pass header.from=transactions.indmoney.com" },
+    { name: "DKIM-Signature", value: "v=1; d=transactions.indmoney.com; s=s1; h=from:to:subject; b=x" },
     { name: "From", value: "<transactions@transactions.indmoney.com>" },
     { name: "To", value: "owner@gmail.com" },
     { name: "Subject", value: subject },

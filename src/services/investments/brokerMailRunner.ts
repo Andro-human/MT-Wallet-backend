@@ -12,7 +12,7 @@ import {
 import { importStatementRow, runBrokerMail, type BrokerMailDeps, type QueuePatch, type QueueRow, type StatementKind, type StoredIndmoneyRow } from "./brokerMailJob.js";
 import { parseCasPdf } from "./casParse.js";
 import { usdInrLookup } from "./fx.js";
-import { runStatementImport } from "./importService.js";
+import { runStatementImport, type ImportResult } from "./importService.js";
 import { backfillAfterImport } from "./priceBackfill.js";
 import {
   claimLease,
@@ -179,8 +179,9 @@ export const investorPan = () => (env.investorPan || env.growwPdfPassword).trim(
  * owner's PAN. The Groww password diagnostic is not written: a statement's
  * password is whatever the owner chose when requesting it.
  */
-export function importStatement(userId: string, bytes: Uint8Array, kind: StatementKind, password?: string) {
+export async function importStatement(userId: string, bytes: Uint8Array, kind: StatementKind, password?: string): Promise<ImportResult> {
   const pan = investorPan();
+  if (!pan) return { status: 400, body: { success: false, code: "no_pan", error: "INVESTOR_PAN is not set, so a statement's owner cannot be checked." } };
   return runStatementImport(
     { userId, bytes, password: password ?? pan, commit: true, expect: kind === "cams_cas" ? "cas_detailed" : "cdsl_cas", ownerPan: pan },
     {
@@ -188,7 +189,7 @@ export function importStatement(userId: string, bytes: Uint8Array, kind: Stateme
       fetchExisting: fetchExistingLedger,
       commit: commitStatementImport,
       commitCdsl: commitCdslStatement,
-      accountSecret: env.supabaseServiceRoleKey,
+      accountSecret: env.cdslAccountSecret,
       fx: usdInrLookup(),
     },
   );
@@ -208,7 +209,7 @@ function realDeps(userId: string, labelId: string): BrokerMailDeps {
     indmoneyRows: () => indmoneyRows(userId),
     importContractNote: async (bytes) => {
       const result = await runStatementImport(
-        { userId, bytes, password, commit: true },
+        { userId, bytes, password, commit: true, expect: "groww_contract_note" },
         { parse: parseCasPdf, fetchExisting: fetchExistingLedger, commit: commitStatementImport, fx },
       );
       const badPassword = result.status === 400 && result.body.code === "bad_password";
