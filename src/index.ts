@@ -46,6 +46,8 @@ async function main() {
     stockPrices,
     brokerMail,
     cryptoPrices,
+    fundPeers,
+    benchmarks,
   ] = await Promise.all([
     import("express"),
     import("cors"),
@@ -66,6 +68,8 @@ async function main() {
     import("./services/investments/stockPrices.js"),
     import("./services/investments/brokerMailRunner.js"),
     import("./services/investments/cryptoPrices.js"),
+    import("./services/investments/fundPeers.js"),
+    import("./services/investments/benchmarks.js"),
   ]);
 
   console.log("[startup] All modules loaded successfully.");
@@ -220,6 +224,12 @@ async function main() {
     });
     brokerMail.runScheduledBrokerMailPickup().catch((err: Error) => {
       console.error("[investments] broker mail pickup failed:", err.message);
+    });
+    fundPeers.runScheduledFundPeers().catch((err: Error) => {
+      console.error("[investments] fund peers failed:", err.message);
+    });
+    benchmarks.runScheduledBenchmarks().catch((err: Error) => {
+      console.error("[investments] benchmark refresh failed:", err.message);
     });
   };
   setTimeout(refreshNavs, 10_000).unref();
