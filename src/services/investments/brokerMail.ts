@@ -5,16 +5,20 @@ export interface MailHeader {
   value: string;
 }
 
-export type Broker = "groww" | "indmoney";
-export type MailKind = "groww_contract_note" | "indmoney_order" | "indmoney_dividend" | "other";
+export type Sender = "groww" | "indmoney" | "cams" | "cdsl";
+export type MailKind = "groww_contract_note" | "indmoney_order" | "indmoney_dividend" | "cams_cas" | "cdsl_cas" | "other";
 
 /** The only From addresses read. Anything else under the label is skipped unread. */
-const SENDERS: Record<string, Broker> = {
+const SENDERS: Record<string, Sender> = {
   "noreply@groww.in": "groww",
   "transactions@transactions.indmoney.com": "indmoney",
+  "donotreply@camsonline.com": "cams",
+  "ecas@cdslstatement.com": "cdsl",
 };
+/** Statement senders must also carry a passing DKIM signature of their own domain that covers To. */
+const STATEMENT_SENDERS = new Set<Sender>(["cams", "cdsl"]);
 /** DMARC domains Google may report for those senders (it reports the organisational domain for some INDmoney mail). */
-const DMARC_DOMAINS = new Set(["groww.in", "indmoney.com", "transactions.indmoney.com"]);
+const DMARC_DOMAINS = new Set(["groww.in", "indmoney.com", "transactions.indmoney.com", "camsonline.com", "cdslstatement.com"]);
 
 const header = (headers: MailHeader[], name: string) => headers.filter((h) => h.name.toLowerCase() === name);
 
@@ -82,7 +86,7 @@ export function normalizeAddress(address: string): string {
   return `${local.split("+")[0].replace(/\./g, "")}@${host}`;
 }
 
-export type Verified = { ok: true; broker: Broker; from: string } | { ok: false; code: string };
+export type Verified = { ok: true; sender: Sender; from: string } | { ok: false; code: string };
 
 /**
  * A broker email is trusted only when Google's own verdict says so: the
@@ -131,22 +135,58 @@ export function verifySender(headers: MailHeader[], ownerAddresses: string[]): V
   const fromHeaders = header(headers, "from");
   const from = fromHeaders.length === 1 ? addresses(fromHeaders[0].value) : [];
   if (from.length !== 1 || !from[0]) return { ok: false, code: "from_unclear" };
-  const broker = SENDERS[from[0]];
-  if (!broker) return { ok: false, code: "unknown_sender" };
+  const sender = SENDERS[from[0]];
+  if (!sender) return { ok: false, code: "unknown_sender" };
   const domain = from[0].split("@")[1];
   if (domain !== dmarcFrom && !domain.endsWith(`.${dmarcFrom}`)) return { ok: false, code: "dmarc_unaligned" };
+  if (STATEMENT_SENDERS.has(sender) && !signedByDomainOverTo(headers.slice(at + 1), clauses, domain)) {
+    return { ok: false, code: "dkim_unaligned" };
+  }
 
   const toHeaders = header(headers, "to");
   const to = toHeaders.length === 1 ? addresses(toHeaders[0].value) : [];
   const owners = new Set(ownerAddresses.map(normalizeAddress));
   if (to.length !== 1 || !to[0] || !owners.has(normalizeAddress(to[0]))) return { ok: false, code: "not_to_owner" };
-  return { ok: true, broker, from: from[0] };
+  return { ok: true, sender, from: from[0] };
 }
 
-export function classify(broker: Broker, subject: string): MailKind {
+/**
+ * Google's results list each passing signature's domain and selector; the
+ * matching DKIM-Signature header must be the sender's own domain and sign To,
+ * so a DMARC pass on SPF alone, or a third party's signature, is not enough.
+ */
+function signedByDomainOverTo(below: MailHeader[], clauses: string[], domain: string): boolean {
+  const passes = clauses
+    .filter((c) => /^dkim\s*=\s*pass\b/i.test(c))
+    .map((c) => ({
+      domain: (/\bheader\.d\s*=\s*(\S+)/i.exec(c)?.[1] ?? /\bheader\.i\s*=\s*\S*@(\S+)/i.exec(c)?.[1] ?? "").toLowerCase(),
+      selector: (/\bheader\.s\s*=\s*(\S+)/i.exec(c)?.[1] ?? "").toLowerCase(),
+    }))
+    .filter((p) => p.domain === domain && p.selector);
+  const tags = (value: string) =>
+    new Map(
+      value
+        .replace(/\s+/g, "")
+        .split(";")
+        .map((t) => t.split("="))
+        .filter((t) => t.length >= 2)
+        .map(([k, ...v]) => [k.toLowerCase(), v.join("=")]),
+    );
+  const signatures = header(below, "dkim-signature").map((h) => tags(h.value));
+  return passes.some((p) => {
+    const same = signatures.filter((t) => (t.get("d") ?? "").toLowerCase() === p.domain && (t.get("s") ?? "").toLowerCase() === p.selector);
+    return same.length > 0 && same.every((t) => (t.get("h") ?? "").toLowerCase().split(":").includes("to"));
+  });
+}
+
+export function classify(sender: Sender, subject: string): MailKind {
   const s = decodeWords(subject).trim();
+  if (sender === "cams") return s === "Consolidated Account Statement - CAMS Mailback Request" ? "cams_cas" : "other";
+  if (sender === "cdsl") {
+    return /^CDSL Consolidated Account Statement \(CAS\) across Mutual Funds and Depositories for-[A-Z]{3}\d{4}-/.test(s) ? "cdsl_cas" : "other";
+  }
   // "Contract Note for dd-mm-yyyy" until mid-2024, then "Report: Contract Note | dd-mm-yyyy".
-  if (broker === "groww") {
+  if (sender === "groww") {
     return /^(?:Report: Contract Note \||Contract Note for) \d{2}-\d{2}-\d{4}$/.test(s) ? "groww_contract_note" : "other";
   }
   if (/^(BUY|SELL) order of .+ is successful$/.test(s)) return "indmoney_order";

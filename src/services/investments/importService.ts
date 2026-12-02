@@ -14,6 +14,7 @@ import { readWorkbook, type Cell, type Workbook } from "./xlsx.js";
 import { isCoinDcxReport, normalizeCoinDcx } from "./coindcx.js";
 import { checkAgainstStoredPassbook, isEpfPassbook, normalizeEpfPassbook } from "./epfPassbook.js";
 import { checkAgainstStoredGroww, completeBseOrderKeys, isContractNote, normalizeContractNote, readPdfItems, type PdfItem } from "./contractNote.js";
+import { normalizeCdsl, type CdslStatement, type ParsedCdsl } from "./cdslStatement.js";
 
 export interface ImportDeps {
   parse: (bytes: Uint8Array, password: string) => Promise<ParsedCas>;
@@ -26,6 +27,10 @@ export interface ImportDeps {
   readSheet?: (bytes: Uint8Array) => Cell[][];
   readWorkbook?: (bytes: Uint8Array) => Workbook;
   readPdf?: (bytes: Uint8Array, password: string) => Promise<PdfItem[]>;
+  /** Writes a CDSL statement, replacing an earlier copy of the same period. */
+  commitCdsl?: (userId: string, statement: CdslStatement) => Promise<{ import_id: string }>;
+  /** Keys demat account references; required to read a CDSL statement. */
+  accountSecret?: string;
   /** yyyy-MM-dd in India. */
   today?: () => string;
 }
@@ -59,6 +64,8 @@ const isPdf = (bytes: Uint8Array) =>
   bytes.length > 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
 const isZip = (bytes: Uint8Array) => bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
 
+type CdslFile = { cdsl: ParsedCdsl; items: PdfItem[] };
+
 type Normalized = {
   import: NormalizedImport | null;
   schemes: SchemeSummary[];
@@ -68,11 +75,14 @@ type Normalized = {
   notes?: Refusal[];
 };
 
+const NOT_OWNER = failure("not_owner", "This statement includes folios or accounts that are not registered to your PAN.");
+
 async function normalizeFile(
   bytes: Uint8Array,
   password: string,
   deps: ImportDeps,
-): Promise<Normalized | ImportResult> {
+  ownerPan?: string,
+): Promise<Normalized | CdslFile | ImportResult> {
   if (isPdf(bytes)) {
     let items: PdfItem[] | null = null;
     try {
@@ -107,6 +117,12 @@ async function normalizeFile(
     } catch (err) {
       if (err instanceof BadPasswordError) return failure("bad_password", "That password did not open the file.");
       return failure("unreadable", "This file could not be read as a mutual fund statement.");
+    }
+    if (parsed.file_type === "CDSL") return { cdsl: parsed as ParsedCdsl, items: items ?? [] };
+    if (ownerPan) {
+      const want = ownerPan.trim().toUpperCase();
+      const folios = parsed.folios ?? [];
+      if (folios.length === 0 || folios.some((f) => (f.PAN ?? "").trim().toUpperCase() !== want)) return NOT_OWNER;
     }
     try {
       return normalizeCas(parsed);
@@ -163,20 +179,79 @@ async function normalizeFile(
  * same file; commit differs only in writing when nothing was refused. The
  * server holds no state between the two calls.
  */
-export async function runStatementImport(
-  input: { userId: string; bytes: Uint8Array; password: string; commit: boolean },
+const UNEXPECTED = failure("unexpected_kind", "This file is not the kind of statement this email should carry.");
+
+async function runCdslImport(
+  file: CdslFile,
+  input: { userId: string; commit: boolean; ownerPan?: string },
   deps: ImportDeps,
 ): Promise<ImportResult> {
-  const normalized = await normalizeFile(input.bytes, input.password, deps);
+  if (!deps.accountSecret) return failure("unsupported", "CDSL statements cannot be read on this server.");
+  const { statement, refusals } = normalizeCdsl(file.cdsl, file.items, deps.accountSecret, input.ownerPan);
+  if (!statement) return failure(refusals[0].code, refusals[0].message);
+  if (input.commit) {
+    if (!deps.commitCdsl) return failure("unsupported", "CDSL statements cannot be stored on this server.");
+    const { import_id } = await deps.commitCdsl(input.userId, statement);
+    return { status: 200, body: { success: true, import_id, added: statement.movements.length, skipped: 0, upgraded: 0 } };
+  }
+  const label = new Map(statement.accounts.map((a) => [a.account_ref, a.label]));
+  return {
+    status: 200,
+    body: {
+      success: true,
+      statement: { kind: "cdsl_cas", period_start: statement.period_start, period_end: statement.period_end },
+      funds: statement.holdings.map((h) => ({
+        name: h.name,
+        isin: h.isin,
+        account_ref: label.get(h.account_ref) ?? h.account_ref,
+        closing_units: h.units,
+        derived_units: h.units,
+        reconciled: true,
+        short: false,
+        new_count: statement.movements.filter((m) => m.account_ref === h.account_ref && m.isin === h.isin).length,
+        existing_count: 0,
+        upgrade_count: 0,
+      })) as FundPreview[],
+      new_count: statement.movements.length,
+      existing_count: 0,
+      upgrade_count: 0,
+      refusals: [],
+      notes: [
+        {
+          code: "cross_check",
+          message: "A CDSL statement is kept as a check on your units. It never changes your transactions.",
+        },
+      ],
+    },
+  };
+}
+
+export async function runStatementImport(
+  input: {
+    userId: string;
+    bytes: Uint8Array;
+    password: string;
+    commit: boolean;
+    /** Refuse any other kind of file. */
+    expect?: string;
+    /** Refuse a statement with a folio or account owner registered to another PAN. */
+    ownerPan?: string;
+  },
+  deps: ImportDeps,
+): Promise<ImportResult> {
+  const normalized = await normalizeFile(input.bytes, input.password, deps, input.ownerPan);
   if ("status" in normalized) return normalized;
+  if ("cdsl" in normalized) {
+    if (input.expect && input.expect !== "cdsl_cas") return UNEXPECTED;
+    return runCdslImport(normalized, input, deps);
+  }
   if (!normalized.import) {
     const [first] = normalized.refusals;
     if (first.code === "fx_missing") return failure("fx_unavailable", first.message);
-    if (first.code === "unsupported" || !normalized.listRefusals) {
-      return failure(first.code === "unsupported" ? "unsupported" : "unreadable", first.message);
-    }
+    if (first.code === "unsupported" || !normalized.listRefusals) return failure(first.code, first.message);
     return { status: 422, body: { success: false, code: "refused", refusals: normalized.refusals } };
   }
+  if (input.expect && normalized.import.source_kind !== input.expect) return UNEXPECTED;
 
   const identityKeys = normalized.import.assets.map((asset) => asset.identity_key);
   const existing = await deps.fetchExisting(input.userId, identityKeys);

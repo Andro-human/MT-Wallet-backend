@@ -3,7 +3,8 @@ import { z } from "zod";
 import { requireApiKey } from "./apiKeyAuth.js";
 import { parseCasPdf } from "../services/investments/casParse.js";
 import { runStatementImport, type ImportDeps } from "../services/investments/importService.js";
-import { commitStatementImport, fetchExistingLedger } from "../services/investments/store.js";
+import { commitCdslStatement, commitStatementImport, fetchExistingLedger } from "../services/investments/store.js";
+import { env } from "../config/env.js";
 import { refreshMutualFundNavs } from "../services/investments/navRefresh.js";
 import { usdInrLookup } from "../services/investments/fx.js";
 import { refreshAlphaPrices, refreshNsePrices } from "../services/investments/stockPrices.js";
@@ -14,6 +15,7 @@ import { runFundPeersIfMissing } from "../services/investments/fundPeers.js";
 import { runScheduledBenchmarks } from "../services/investments/benchmarks.js";
 import {
   brokerMailOwnerId,
+  importStatementWithPassword,
   runBrokerMailPickup,
   startBrokerMailPickup,
   type PickupStart,
@@ -35,6 +37,8 @@ const deps: ImportDeps = {
   parse: parseCasPdf,
   fetchExisting: fetchExistingLedger,
   commit: commitStatementImport,
+  commitCdsl: commitCdslStatement,
+  accountSecret: env.supabaseServiceRoleKey,
   fx: usdInrLookup(),
 };
 
@@ -248,6 +252,38 @@ router.post("/broker-mail/retry", async (req: Request, res: Response): Promise<v
   } catch {
     console.error("[investments] broker mail retry failed");
     if (!res.headersSent) res.status(500).json({ success: false, code: "server_error", error: "Could not retry that email." });
+  }
+});
+
+const StatementPasswordBody = z.object({ queue_id: z.string().uuid(), password: z.string().min(1).max(64) });
+
+/** Imports one emailed statement that the PAN did not open, with the password the owner typed for it. Never stored. */
+router.post("/broker-mail/statement-password", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const user = await requireApiKey(req, res);
+    if (!user) return;
+    const body = StatementPasswordBody.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ success: false, code: "invalid_request", error: "Send queue_id and password." });
+      return;
+    }
+    if ((await brokerMailOwnerId()) !== user.id) {
+      res.status(NOT_OWNER.status).json(NOT_OWNER.body);
+      return;
+    }
+    const result = await importStatementWithPassword(user.id, body.data.queue_id, body.data.password);
+    if (!result) {
+      res.status(404).json({ success: false, code: "not_waiting", error: "That statement is not waiting for a password. Reload and try again." });
+      return;
+    }
+    if (result.code === "statement_password") {
+      res.status(400).json({ success: false, code: "bad_password", error: "That password did not open the statement." });
+      return;
+    }
+    res.json({ success: true, status: result.status, code: result.code });
+  } catch {
+    console.error("[investments] statement password import failed");
+    if (!res.headersSent) res.status(500).json({ success: false, code: "server_error", error: "Could not import that statement." });
   }
 });
 

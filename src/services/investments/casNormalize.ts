@@ -24,7 +24,7 @@ export interface ParsedCas {
   file_type?: string;
   cas_type?: string;
   statement_period?: { from?: string; to?: string };
-  folios?: { folio: string; schemes: ParsedCasScheme[] }[];
+  folios?: { folio: string; PAN?: string | null; schemes: ParsedCasScheme[] }[];
   parse_warnings?: unknown[];
 }
 
