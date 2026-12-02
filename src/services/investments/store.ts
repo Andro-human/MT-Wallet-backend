@@ -1,4 +1,5 @@
 import { supabase } from "../supabase.js";
+import type { CdslStatement } from "./cdslStatement.js";
 import type { NormalizedImport } from "./casNormalize.js";
 import type { ExistingLedgerRow } from "./importPlan.js";
 
@@ -54,6 +55,12 @@ export async function commitStatementImport(
   });
   if (error) throw new Error(`${fn} failed: ${error.message}`);
   return data as { import_id: string; added: number; skipped: number };
+}
+
+export async function commitCdslStatement(userId: string, statement: CdslStatement): Promise<{ import_id: string }> {
+  const { data, error } = await supabase.rpc("commit_cdsl_statement", { p_user_id: userId, p_payload: statement });
+  if (error) throw new Error("commit_cdsl_statement failed");
+  return data as { import_id: string };
 }
 
 export interface FundAsset {

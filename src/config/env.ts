@@ -81,6 +81,8 @@ export const env = {
   gmailInvestmentsLabelName: optionalEnv("GMAIL_INVESTMENTS_LABEL_NAME", "Inbound-Investments"),
   // The owner's PAN: the password on Groww contract notes. Never logged or stored.
   growwPdfPassword: optionalEnv("GROWW_PDF_PASSWORD", ""),
+  /** Opens contract notes and statements, and is checked against each statement's PAN. Falls back to GROWW_PDF_PASSWORD. */
+  investorPan: optionalEnv("INVESTOR_PAN", ""),
   // Other addresses of the owner that brokers may write to, comma-separated.
   brokerOwnerAddresses: optionalEnv("BROKER_OWNER_ADDRESSES", "")
     .split(",")

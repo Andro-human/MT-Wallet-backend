@@ -9,12 +9,13 @@ import {
   isGmailFullyAuthed,
   listMessageIdsWithLabel,
 } from "../gmail.js";
-import { runBrokerMail, type BrokerMailDeps, type QueuePatch, type QueueRow, type StoredIndmoneyRow } from "./brokerMailJob.js";
+import { importStatementRow, runBrokerMail, type BrokerMailDeps, type QueuePatch, type QueueRow, type StatementKind, type StoredIndmoneyRow } from "./brokerMailJob.js";
 import { parseCasPdf } from "./casParse.js";
 import { usdInrLookup } from "./fx.js";
 import { runStatementImport } from "./importService.js";
 import {
   claimLease,
+  commitCdslStatement,
   commitStatementImport,
   fetchExistingLedger,
   getSourceStatuses,
@@ -169,11 +170,33 @@ export function passwordDiagnostic(password: string, processEnv: NodeJS.ProcessE
 
 const PROCESS_STARTED = new Date(Date.now() - process.uptime() * 1000);
 
+/** A PAN is upper-case letters and digits; this forgives case and stray spaces in the setting. */
+export const investorPan = () => (env.investorPan || env.growwPdfPassword).trim().toUpperCase();
+
+/**
+ * An emailed statement must be the kind its sender sends and belong to the
+ * owner's PAN. The Groww password diagnostic is not written: a statement's
+ * password is whatever the owner chose when requesting it.
+ */
+export function importStatement(userId: string, bytes: Uint8Array, kind: StatementKind, password?: string) {
+  const pan = investorPan();
+  return runStatementImport(
+    { userId, bytes, password: password ?? pan, commit: true, expect: kind === "cams_cas" ? "cas_detailed" : "cdsl_cas", ownerPan: pan },
+    {
+      parse: parseCasPdf,
+      fetchExisting: fetchExistingLedger,
+      commit: commitStatementImport,
+      commitCdsl: commitCdslStatement,
+      accountSecret: env.supabaseServiceRoleKey,
+      fx: usdInrLookup(),
+    },
+  );
+}
+
 function realDeps(userId: string, labelId: string): BrokerMailDeps {
   const fx = usdInrLookup();
   const owners = env.brokerOwnerAddresses;
-  // A PAN is upper-case letters and digits; this forgives case and stray spaces in the setting.
-  const password = env.growwPdfPassword.trim().toUpperCase();
+  const password = investorPan();
   return {
     listLabelMessages: () => listMessageIdsWithLabel(labelId),
     internalDate: getMessageInternalDate,
@@ -191,6 +214,7 @@ function realDeps(userId: string, labelId: string): BrokerMailDeps {
       await recordSourceResult(PASSWORD_SOURCE, badPassword ? passwordDiagnostic(password, process.env, PROCESS_STARTED) : null);
       return result;
     },
+    importStatement: (bytes, kind, given) => importStatement(userId, bytes, kind, given),
     commit: (payload) => commitStatementImport(userId, payload),
     fx,
     now: () => new Date(),
@@ -268,4 +292,34 @@ async function pickup(apiKey: string): Promise<void> {
     await recordSourceResult(SOURCE, message);
     console.error("[broker-mail] run failed:", message.slice(0, 200));
   }
+}
+
+/**
+ * Imports one statement email that the PAN did not open, with the password the
+ * owner typed for it. The password is used for this call only: never stored,
+ * logged or written to the queue.
+ */
+export async function importStatementWithPassword(
+  userId: string,
+  queueId: string,
+  password: string,
+): Promise<{ status: QueuePatch["status"]; code: string | null } | null> {
+  const { data, error } = await supabase
+    .from("broker_email_queue")
+    .select("id, gmail_message_id, internal_date, status, code, first_attempt_at, message_id_hash, payload")
+    .eq("id", queueId)
+    .eq("user_id", userId)
+    .eq("status", "failed")
+    .eq("code", "statement_password")
+    .maybeSingle();
+  if (error) throw new Error("queue lookup failed");
+  if (!data) return null;
+  const row = data as QueueRow;
+  const patch = await importStatementRow(row, {
+    fetchMail: getBrokerMessage,
+    fetchAttachment: getAttachmentBytes,
+    importStatement: (bytes, kind, given) => importStatement(userId, bytes, kind, given),
+  }, password);
+  await queueStore(userId).update(row.id, patch);
+  return { status: patch.status, code: patch.code };
 }

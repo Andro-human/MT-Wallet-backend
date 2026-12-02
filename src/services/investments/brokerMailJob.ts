@@ -91,12 +91,17 @@ export interface BrokerMailDeps {
   };
   indmoneyRows: () => Promise<StoredIndmoneyRow[]>;
   importContractNote: (bytes: Uint8Array) => Promise<ImportResult>;
+  /** Without a password, the configured PAN opens it. */
+  importStatement: (bytes: Uint8Array, kind: StatementKind, password?: string) => Promise<ImportResult>;
   commit: (payload: NormalizedImport) => Promise<{ import_id: string; added: number; skipped: number; upgraded?: number }>;
   fx: FxLookup;
   now: () => Date;
 }
 
 class TransientError extends Error {}
+
+export type StatementKind = "cams_cas" | "cdsl_cas";
+export const isStatementKind = (kind: MailKind | undefined): kind is StatementKind => kind === "cams_cas" || kind === "cdsl_cas";
 
 const MAX_PDF_BYTES = 3.5 * 1024 * 1024;
 const RUN_BUDGET_MS = 5 * 60 * 1000;
@@ -282,6 +287,36 @@ function emailImport(account: string, date: string, asset: ReturnType<typeof usA
   };
 }
 
+/** Maps an emailed statement's import to a final queue state. A password failure waits for the owner to supply one. */
+export function statementOutcome(result: ImportResult): QueuePatch {
+  if (result.status === 200 && "import_id" in result.body) {
+    const { added, upgraded, import_id } = result.body;
+    return added + upgraded === 0 ? final("skipped", "already_imported", { import_id }) : final("imported", null, { import_id });
+  }
+  if (result.status === 422) return final("failed", result.body.refusals[0]?.code ?? "refused");
+  if (result.status === 400) {
+    if (result.body.code === "bad_password") return final("failed", "statement_password");
+    if (result.body.code === "not_detailed") return final("skipped", "not_detailed");
+    return final("failed", result.body.code);
+  }
+  return final("failed", "unexpected_result");
+}
+
+/** Reads a statement row's single PDF from Gmail and imports it, with the owner's password for it when given. The file is never stored. */
+export async function importStatementRow(
+  row: QueueRow,
+  deps: Pick<BrokerMailDeps, "fetchMail" | "fetchAttachment" | "importStatement">,
+  password?: string,
+): Promise<QueuePatch> {
+  const kind = row.payload.kind;
+  if (!isStatementKind(kind)) return final("failed", "no_payload");
+  const mail = await deps.fetchMail(row.gmail_message_id);
+  const pdf = mail.pdfs.length === 1 ? mail.pdfs[0] : null;
+  if (!pdf || pdf.size > MAX_PDF_BYTES) return final("failed", "unexpected_attachments", { payload: row.payload });
+  const bytes = await deps.fetchAttachment(row.gmail_message_id, pdf.attachmentId);
+  return { ...statementOutcome(await deps.importStatement(bytes, kind, password)), payload: row.payload };
+}
+
 async function commitOutcome(deps: BrokerMailDeps, built: NormalizedImport | QueuePatch, payload: QueuePayload): Promise<QueuePatch> {
   if ("status" in built) return { ...built, payload };
   const written = await deps.commit(built);
@@ -314,6 +349,7 @@ async function resolveAndWrite(deps: BrokerMailDeps, payload: QueuePayload, name
 
 export async function processRow(row: QueueRow, deps: BrokerMailDeps, names: Map<string, string>): Promise<QueuePatch> {
   if (row.payload.verified && row.message_id_hash) {
+    if (isStatementKind(row.payload.kind)) return importStatementRow(row, deps);
     return resolveAndWrite(deps, row.payload, names, row.message_id_hash);
   }
 
@@ -322,7 +358,7 @@ export async function processRow(row: QueueRow, deps: BrokerMailDeps, names: Map
   if (!verified.ok) return final("skipped", verified.code);
 
   const subject = decodeWords(headerValue(mail.headers, "subject") ?? "");
-  const kind = classify(verified.broker, subject);
+  const kind = classify(verified.sender, subject);
   const messageId = headerValue(mail.headers, "message-id");
   if (!messageId) return final("failed", "no_message_id", { kind });
   const hash = hashMessageId(messageId);
@@ -337,6 +373,13 @@ export async function processRow(row: QueueRow, deps: BrokerMailDeps, names: Map
     const pdf = mail.pdfs.length === 1 ? mail.pdfs[0] : null;
     if (!pdf || pdf.size > MAX_PDF_BYTES) return final("failed", "unexpected_attachments", tagged);
     return { ...contractNoteOutcome(await deps.importContractNote(await deps.fetchAttachment(row.gmail_message_id, pdf.attachmentId))), ...tagged };
+  }
+  if (isStatementKind(kind)) {
+    const pdf = mail.pdfs.length === 1 ? mail.pdfs[0] : null;
+    if (!pdf || pdf.size > MAX_PDF_BYTES) return final("failed", "unexpected_attachments", tagged);
+    const payload: QueuePayload = { verified: true, kind, sent_at: sent.toISOString() };
+    const bytes = await deps.fetchAttachment(row.gmail_message_id, pdf.attachmentId);
+    return { ...statementOutcome(await deps.importStatement(bytes, kind)), payload, ...tagged };
   }
   if (kind === "other") return final("skipped", "other", tagged);
 
