@@ -252,3 +252,66 @@ test("a CoinDCX report with a bad row lists the refusal", async () => {
   assert.equal(result.status, 422);
   assert.equal("refusals" in result.body && result.body.refusals[0].code, "unsupported_pair");
 });
+
+const OWNER_PAN = "ABCDE1234F";
+const withFolioPans = (...pans: (string | null)[]) => {
+  const cas = syntheticCas();
+  cas.folios = (cas.folios ?? []).map((f, i) => ({ ...f, PAN: pans[i % pans.length] }));
+  return cas;
+};
+
+test("with an owner PAN, every folio must carry it", async () => {
+  const mine = await runStatementImport({ ...input(false), ownerPan: OWNER_PAN }, fakeDeps({ parse: async () => withFolioPans(OWNER_PAN) }).deps);
+  assert.equal(mine.status, 200);
+  const family = await runStatementImport({ ...input(false), ownerPan: OWNER_PAN }, fakeDeps({ parse: async () => withFolioPans(OWNER_PAN, "ZZZZZ9999Z") }).deps);
+  assert.equal(family.status === 400 && family.body.code, "not_owner");
+  const blank = await runStatementImport({ ...input(false), ownerPan: OWNER_PAN }, fakeDeps({ parse: async () => withFolioPans("") }).deps);
+  assert.equal(blank.status === 400 && blank.body.code, "not_owner");
+});
+
+test("a file of another kind than expected is refused before anything is written", async () => {
+  const { deps, commits } = fakeDeps();
+  const result = await runStatementImport({ ...input(true), expect: "groww_contract_note" }, deps);
+  assert.equal(result.status === 400 && result.body.code, "unexpected_kind");
+  assert.equal(commits.length, 0);
+});
+
+test("a CDSL statement previews its holdings and commits only through its own store", async () => {
+  const cdsl = {
+    file_type: "CDSL",
+    statement_period: { from: "01-Oct-2026", to: "31-Oct-2026" },
+    accounts: [
+      {
+        type: "CDSL Demat Account",
+        dp_id: "12033200",
+        client_id: "00001234",
+        owners: [{ name: "Example Owner", PAN: OWNER_PAN }],
+        mutual_funds: [{ name: "Example Fund", isin: "INF000A01AA1", balance: "12.5" }],
+        equities: [],
+      },
+    ],
+  };
+  const stored: unknown[] = [];
+  const { deps, commits } = fakeDeps({
+    parse: async () => cdsl as never,
+    readPdf: async () => [],
+    accountSecret: "secret",
+    commitCdsl: async (_u, statement) => {
+      stored.push(statement);
+      return { import_id: "cdsl-1" };
+    },
+  });
+  const preview = await runStatementImport(input(false), deps);
+  assert.ok(preview.status === 200 && "funds" in preview.body);
+  if (preview.status === 200 && "funds" in preview.body) {
+    assert.equal(preview.body.statement.kind, "cdsl_cas");
+    assert.deepEqual(preview.body.funds.map((f) => [f.isin, f.closing_units, f.account_ref]), [["INF000A01AA1", "12.5", "••1234"]]);
+    assert.equal(preview.body.notes[0].code, "cross_check");
+  }
+  const committed = await runStatementImport({ ...input(true), expect: "cdsl_cas", ownerPan: OWNER_PAN }, deps);
+  assert.deepEqual(committed.body, { success: true, import_id: "cdsl-1", added: 0, skipped: 0, upgraded: 0 });
+  assert.equal(stored.length, 1);
+  assert.equal(commits.length, 0);
+  const wrong = await runStatementImport({ ...input(true), expect: "cas_detailed" }, deps);
+  assert.equal(wrong.status === 400 && wrong.body.code, "unexpected_kind");
+});

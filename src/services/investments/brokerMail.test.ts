@@ -25,7 +25,7 @@ const headers = (over: Partial<Record<string, string>> = {}, extra: MailHeader[]
 ];
 
 test("a genuine INDmoney email addressed to the owner is verified", () => {
-  assert.deepEqual(verifySender(headers(), OWNER), { ok: true, broker: "indmoney", from: "transactions@transactions.indmoney.com" });
+  assert.deepEqual(verifySender(headers(), OWNER), { ok: true, sender: "indmoney", from: "transactions@transactions.indmoney.com" });
 });
 
 test("Google reporting the organisational domain still aligns with the sender", () => {
@@ -41,7 +41,7 @@ test("a Groww email is verified against groww.in", () => {
     }),
     OWNER,
   );
-  assert.deepEqual(v, { ok: true, broker: "groww", from: "noreply@groww.in" });
+  assert.deepEqual(v, { ok: true, sender: "groww", from: "noreply@groww.in" });
 });
 
 test("only the topmost Authentication-Results counts, and it must be Google's", () => {
@@ -163,4 +163,56 @@ test("a display name that looks like an allowed address does not pass as the sen
 test("an encoded subject is decoded before it is classified", () => {
   const encoded = `=?UTF-8?B?${Buffer.from("🔔 A, Dividend Received: $0.27 from X | Check Now").toString("base64")}?=`;
   assert.equal(classify("indmoney", encoded), "indmoney_dividend");
+});
+
+const camsHeaders = (dkim: string, signatures: string[]): MailHeader[] => [
+  {
+    name: "Authentication-Results",
+    value: `mx.google.com; ${dkim} spf=pass smtp.mailfrom=donotreply@camsonline.com; dmarc=pass (p=QUARANTINE) header.from=camsonline.com`,
+  },
+  ...signatures.map((value) => ({ name: "DKIM-Signature", value })),
+  { name: "From", value: "CAMS Mailback Server <donotreply@camsonline.com>" },
+  { name: "To", value: "owner.name@gmail.com" },
+  { name: "Subject", value: "Consolidated Account Statement - CAMS Mailback Request" },
+];
+const SIGNED_TO = "v=1; a=rsa-sha256; d=camsonline.com; s=mail1; h=From:To:Date:Subject; bh=x; b=y";
+
+test("a statement sender needs its own passing DKIM signature over To", () => {
+  const ok = verifySender(camsHeaders("dkim=pass header.i=@camsonline.com header.s=mail1 header.b=abc;", [SIGNED_TO]), OWNER);
+  assert.deepEqual(ok, { ok: true, sender: "cams", from: "donotreply@camsonline.com" });
+
+  const spfOnly = verifySender(camsHeaders("", [SIGNED_TO]), OWNER);
+  assert.deepEqual(spfOnly, { ok: false, code: "dkim_unaligned" });
+
+  const relay = verifySender(
+    camsHeaders("dkim=pass header.i=@relay.example header.s=r1;", ["v=1; d=relay.example; s=r1; h=from:to:subject"]),
+    OWNER,
+  );
+  assert.deepEqual(relay, { ok: false, code: "dkim_unaligned" });
+
+  const noTo = verifySender(
+    camsHeaders("dkim=pass header.i=@camsonline.com header.s=mail1;", ["v=1; d=camsonline.com; s=mail1; h=From:Date:Subject"]),
+    OWNER,
+  );
+  assert.deepEqual(noTo, { ok: false, code: "dkim_unaligned" });
+
+  const forgedExtra = verifySender(
+    camsHeaders("dkim=pass header.i=@camsonline.com header.s=mail1; dkim=fail header.i=@camsonline.com header.s=mail1;", [
+      "v=1; d=camsonline.com; s=mail1; h=From:Date:Subject",
+      SIGNED_TO,
+    ]),
+    OWNER,
+  );
+  assert.deepEqual(forgedExtra, { ok: false, code: "dkim_unaligned" });
+});
+
+test("statement subjects classify by sender", () => {
+  assert.equal(classify("cams", "Consolidated Account Statement - CAMS Mailback Request"), "cams_cas");
+  assert.equal(classify("cams", "Change in Base Expense Ratio"), "other");
+  assert.equal(
+    classify("cdsl", "CDSL Consolidated Account Statement (CAS) across Mutual Funds and Depositories for-OCT2026-1234567890-1-1"),
+    "cdsl_cas",
+  );
+  assert.equal(classify("cdsl", "CDSL newsletter"), "other");
+  assert.equal(classify("groww", "Consolidated Account Statement - CAMS Mailback Request"), "other");
 });

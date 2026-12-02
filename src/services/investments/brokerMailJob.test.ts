@@ -2,9 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   contractNoteOutcome,
+  importStatementRow,
   learnIdentity,
   orderRows,
   runBrokerMail,
+  statementOutcome,
   type BrokerMailDeps,
   type FetchedMail,
   type QueuePatch,
@@ -185,6 +187,7 @@ function fakeDeps(over: Partial<BrokerMailDeps> = {}) {
     },
     indmoneyRows: async () => [],
     importContractNote: async () => ({ status: 200, body: { success: true, import_id: "imp1", added: 2, skipped: 0, upgraded: 1 } }),
+    importStatement: async () => ({ status: 200, body: { success: true, import_id: "imp3", added: 5, skipped: 0, upgraded: 0 } }),
     commit: async () => ({ import_id: "imp2", added: 2, skipped: 0 }),
     fx,
     now: () => new Date(clock),
@@ -309,4 +312,71 @@ test("the run stops when its time is up", async () => {
   many.deps.importContractNote = async (b) => { many.advance(3 * 60 * 1000); return slow(b); };
   const result = await runBrokerMail(many.deps);
   assert.equal(result.processed, 2);
+});
+
+const camsMail = (): FetchedMail => ({
+  internalDate: new Date("2026-11-30T10:00:05Z"),
+  headers: [
+    {
+      name: "Authentication-Results",
+      value: "mx.google.com; dkim=pass header.i=@camsonline.com header.s=mail1; dmarc=pass (p=QUARANTINE) header.from=camsonline.com",
+    },
+    { name: "DKIM-Signature", value: "v=1; d=camsonline.com; s=mail1; h=From:To:Date:Subject; b=x" },
+    { name: "From", value: "CAMS Mailback Server <donotreply@camsonline.com>" },
+    { name: "To", value: "owner@gmail.com" },
+    { name: "Subject", value: "Consolidated Account Statement - CAMS Mailback Request" },
+    { name: "Date", value: "Mon, 30 Nov 2026 10:00:00 +0000" },
+    { name: "Message-ID", value: "<cas-1@cams.example>" },
+  ],
+  html: null,
+  pdfs: [{ attachmentId: "pdf1", size: 120_000 }],
+});
+
+test("statement results map to final queue states; a password miss waits for the owner", () => {
+  assert.deepEqual(statementOutcome({ status: 200, body: { success: true, import_id: "i1", added: 4, skipped: 0, upgraded: 0 } }), {
+    status: "imported", code: null, import_id: "i1",
+  });
+  assert.equal(statementOutcome({ status: 200, body: { success: true, import_id: "i2", added: 0, skipped: 9, upgraded: 0 } }).code, "already_imported");
+  assert.deepEqual(statementOutcome({ status: 400, body: { success: false, code: "bad_password", error: "" } }), { status: "failed", code: "statement_password" });
+  assert.deepEqual(statementOutcome({ status: 400, body: { success: false, code: "not_detailed", error: "" } }), { status: "skipped", code: "not_detailed" });
+  assert.deepEqual(statementOutcome({ status: 400, body: { success: false, code: "not_owner", error: "" } }), { status: "failed", code: "not_owner" });
+  assert.deepEqual(
+    statementOutcome({ status: 422, body: { success: false, code: "refused", refusals: [{ code: "units_mismatch", message: "" }] } }),
+    { status: "failed", code: "units_mismatch" },
+  );
+});
+
+test("an emailed CAMS statement is imported as a detailed CAS with the PAN", async () => {
+  const calls: [string, string | undefined][] = [];
+  const { deps, updates } = fakeDeps({
+    fetchMail: async () => camsMail(),
+    importStatement: async (_bytes, kind, password) => {
+      calls.push([kind, password]);
+      return { status: 200, body: { success: true, import_id: "imp9", added: 12, skipped: 0, upgraded: 0 } };
+    },
+  });
+  await runBrokerMail(deps);
+  assert.deepEqual(calls, [["cams_cas", undefined]]);
+  assert.equal(updates[0][1].status, "imported");
+  assert.equal(updates[0][1].kind, "cams_cas");
+  assert.deepEqual(updates[0][1].payload, { verified: true, kind: "cams_cas", sent_at: "2026-11-30T10:00:00.000Z" });
+});
+
+test("a statement row is imported again with the owner's password, its PDF read afresh from Gmail", async () => {
+  const seen: string[] = [];
+  const row: QueueRow = {
+    id: "q1", gmail_message_id: "g1", internal_date: "2026-11-30T10:00:05Z", status: "failed", code: "statement_password",
+    first_attempt_at: null, message_id_hash: "h", payload: { verified: true, kind: "cams_cas" },
+  };
+  const patch = await importStatementRow(row, {
+    fetchMail: async () => camsMail(),
+    fetchAttachment: async (_g, attachmentId) => { seen.push(attachmentId); return new Uint8Array([1]); },
+    importStatement: async (_b, kind, password) => {
+      seen.push(`${kind}:${password}`);
+      return { status: 200, body: { success: true, import_id: "imp5", added: 3, skipped: 0, upgraded: 0 } };
+    },
+  }, "typed-password");
+  assert.deepEqual(seen, ["pdf1", "cams_cas:typed-password"]);
+  assert.equal(patch.status, "imported");
+  assert.ok(!JSON.stringify(patch).includes("typed-password"));
 });

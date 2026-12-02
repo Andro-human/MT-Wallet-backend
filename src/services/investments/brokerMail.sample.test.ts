@@ -48,7 +48,7 @@ for (const [i, want] of ((expected?.indmoneyOrders ?? []) as any[]).entries()) {
   const file = sampleFile(want.file);
   test(`private INDmoney order email ${i + 1} verifies and parses`, { skip: !file && "no sample" }, () => {
     const mail = readEml(file!);
-    assert.deepEqual(verifySender(mail.headers, owner(mail.headers)), { ok: true, broker: "indmoney", from: "transactions@transactions.indmoney.com" });
+    assert.deepEqual(verifySender(mail.headers, owner(mail.headers)), { ok: true, sender: "indmoney", from: "transactions@transactions.indmoney.com" });
     assert.equal(classify("indmoney", subject(mail.headers)), "indmoney_order");
     assert.deepEqual(parseIndmoneyOrder(subject(mail.headers), mail.html), want.order);
     assert.deepEqual(verifySender(mail.headers, ["someone.else@gmail.com"]), { ok: false, code: "not_to_owner" });
@@ -66,7 +66,7 @@ test("the private dividend email verifies through the organisational domain and 
 const contractNote = sampleFile(expected?.growwContractNoteEmail?.file);
 test("the private Groww contract-note email verifies and carries its PDF", { skip: !contractNote && "no sample" }, () => {
   const mail = readEml(contractNote!);
-  assert.deepEqual(verifySender(mail.headers, owner(mail.headers)), { ok: true, broker: "groww", from: "noreply@groww.in" });
+  assert.deepEqual(verifySender(mail.headers, owner(mail.headers)), { ok: true, sender: "groww", from: "noreply@groww.in" });
   assert.equal(classify("groww", subject(mail.headers)), "groww_contract_note");
   assert.equal(mail.pdfs, expected.growwContractNoteEmail.pdfs);
 });
