@@ -34,10 +34,12 @@ export interface CdslHolding {
 
 /**
  * What a movement is, read from its description, which is never stored. Only
- * the first two are ever costed: anything else (a bonus, a transfer, a pledge,
- * an IPO allotment) moves units without the owner paying or receiving money.
+ * trades are ever costed: anything else (a bonus, a transfer, a pledge, an IPO
+ * allotment) moves units without the owner paying or receiving money.
+ * `redemption` is dated the day it was priced; `early_payin` (units delivered
+ * to the broker's clearing account for a sale) the business day after.
  */
-export type MovementKind = "settlement_credit" | "redemption" | "other";
+export type MovementKind = "settlement_credit" | "redemption" | "early_payin" | "other";
 
 export interface CdslMovement {
   account_ref: string;
@@ -113,8 +115,13 @@ const DESCRIPTION_REACH = 30;
 
 export function movementKind(units: bigint, text: string[]): MovementKind {
   const joined = text.join(" ");
-  if (units > 0n && /\b(BSECH|NSCCL|ICCL)-CR\b/.test(joined) && /\bSETT\b/.test(joined)) return "settlement_credit";
-  if (units < 0n && (text.some((t) => /^CM:/.test(t)) || /\b(NSE|BSE)DR\b/.test(joined))) return "redemption";
+  if (units > 0n) {
+    if (/\b(BSECH|NSCCL|ICCL)-CR\b/.test(joined) && /\bSETT\b/.test(joined)) return "settlement_credit";
+    if (/\bON-CR\b/.test(joined) && /\bSET:\d/.test(joined)) return "settlement_credit";
+  } else if (units < 0n) {
+    if (/\bEP-DR\b/.test(joined) && /\bCtBo:\d/.test(joined)) return "early_payin";
+    if (text.some((t) => /^CM:/.test(t)) || /\b(NSE|BSE)DR\b/.test(joined)) return "redemption";
+  }
   return "other";
 }
 

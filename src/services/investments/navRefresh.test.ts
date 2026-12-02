@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseNavAll, refreshMutualFundNavs, type NavRefreshDeps } from "./navRefresh.js";
+import { isEtfCategory, parseNavAll, refreshMutualFundNavs, type NavRefreshDeps } from "./navRefresh.js";
 
 const FILE = [
   "Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date",
@@ -20,12 +20,30 @@ test("the NAV file is read by ISIN, in both column layouts", () => {
     name: "Example Flexi Cap Fund",
     nav: "120.5000",
     date: "2026-11-30",
+    category: "Equity Scheme - Flexi Cap Fund",
   });
   assert.equal(navs.get("INF000C01021")?.amfi_code, "100002");
   assert.equal(navs.get("INF000E01015")?.nav, "15.5000");
   assert.equal(navs.get("INF000E01015")?.name, "Old Format Fund");
   assert.equal(navs.has("INF000D01014"), false);
   assert.equal(navs.has("-"), false);
+});
+
+test("ETF headings are told apart from index funds and fund of funds", () => {
+  const navs = parseNavAll(
+    [
+      "Open Ended Schemes(Exchange Traded Funds (ETFs) - Gold ETF)",
+      "100005;INF000F01016;-;Example Gold;Regular;Growth;80.1000;30-Nov-2026",
+      "Open Ended Schemes(Other Scheme - Other  ETFs)",
+      "100006;INF000G01017;-;Example Nifty;Regular;Growth;250.0000;30-Nov-2026",
+      "Open Ended Schemes(Other Scheme - Index Funds)",
+      "100007;INF000H01018;-;Example Index Fund;Direct Plan;Growth;15.0000;30-Nov-2026",
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    ["INF000F01016", "INF000G01017", "INF000H01018"].map((isin) => isEtfCategory(navs.get(isin)!.category)),
+    [true, true, false],
+  );
 });
 
 function fakeDeps(overrides: Partial<NavRefreshDeps> = {}) {

@@ -14,7 +14,12 @@ export interface AmfiNav {
   name: string;
   nav: string;
   date: string;
+  /** The heading the scheme is listed under, such as "Equity Scheme - Flexi Cap Fund". */
+  category: string;
 }
+
+/** AMFI lists every ETF under a heading that names ETFs; index funds and fund of funds sit elsewhere. */
+export const isEtfCategory = (category: string) => /\bETFs?\b/i.test(category);
 
 /**
  * AMFI has published this file with 6 columns and with 8 (Plan and Option
@@ -23,7 +28,13 @@ export interface AmfiNav {
  */
 export function parseNavAll(text: string): Map<string, AmfiNav> {
   const byIsin = new Map<string, AmfiNav>();
+  let category = "";
   for (const line of text.split(/\r?\n/)) {
+    const heading = /^(?:Open|Close|Interval)[^;]*?Schemes?\s*\((.*)\)\s*$/i.exec(line.trim());
+    if (heading) {
+      category = heading[1].replace(/\s+/g, " ");
+      continue;
+    }
     const cols = line.split(";").map((col) => col.trim());
     if (cols.length < 6 || !/^\d+$/.test(cols[0])) continue;
     const nav = cols[cols.length - 2];
@@ -36,6 +47,7 @@ export function parseNavAll(text: string): Map<string, AmfiNav> {
       name: cols[3].replace(/\s+/g, " "),
       nav,
       date: `${dateMatch[3]}-${month}-${dateMatch[1]}`,
+      category,
     };
     for (const isin of [cols[1], cols[2]]) {
       if (ISIN_RE.test(isin)) byIsin.set(isin, entry);

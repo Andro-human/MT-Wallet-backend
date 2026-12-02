@@ -112,6 +112,9 @@ test("only exchange settlement credits and redemptions are costed kinds", () => 
   assert.equal(movementKind(5n, ["00000001", "INITIAL PUBLIC", "OFFERING", "CREDIT"]), "other");
   assert.equal(movementKind(5n, ["12 00000001C001", "BONUS CREDIT"]), "other");
   assert.equal(movementKind(-5n, ["CM:M00001", "NSEDR"]), "redemption");
+  assert.equal(movementKind(5n, ["ON-CR TD:000001", "TX:000001", "0000000000000001", "SET:2024000000001"]), "settlement_credit");
+  assert.equal(movementKind(-5n, ["CtBo:1100000000000001", "EP-DR Txn:00000001", "2024000000001"]), "early_payin");
+  assert.equal(movementKind(5n, ["CtBo:1100000000000001", "EP-DR Txn:00000001"]), "other");
   assert.equal(movementKind(-5n, ["12 00000001C001", "INTER DEPOSITORY TRANSFER"]), "other");
   assert.equal(movementKind(-5n, ["BSECH-CR IN000001", "SETT 2026000000001"]), "other");
 
