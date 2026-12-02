@@ -34,7 +34,7 @@ export interface CdslNavDeps {
   fundCandidates: () => Promise<FundCandidate[]>;
   createFunds: (funds: (FundCandidate & { amfi_code: string })[]) => Promise<void>;
   unchecked: (since: string) => Promise<UncheckedMovement[]>;
-  /** AMFI codes already on the owners' fund assets, by ISIN. */
+  /** AMFI codes already on the owners' fund assets, by ISIN. ETFs are never estimated, so they get no code and no fetch. */
   knownCodes: (isins: string[]) => Promise<Map<string, string>>;
   fetchNavAll: () => Promise<string>;
   mfapi: (amfiCode: string) => Promise<PricePoint[]>;
@@ -92,7 +92,7 @@ export async function fillCdslNavs(
     const codes = await deps.knownCodes(isins);
     if (isins.some((isin) => !codes.has(isin))) {
       for (const [isin, nav] of await amfi()) {
-        if (!codes.has(isin)) codes.set(isin, nav.amfi_code);
+        if (!codes.has(isin) && !isEtfCategory(nav.category)) codes.set(isin, nav.amfi_code);
       }
     }
 
@@ -188,7 +188,12 @@ const liveDeps: CdslNavDeps = {
     return (data ?? []) as UncheckedMovement[];
   },
   knownCodes: async (isins) => {
-    const { data, error } = await supabase.from("assets").select("isin, amfi_code").in("isin", isins).not("amfi_code", "is", null);
+    const { data, error } = await supabase
+      .from("assets")
+      .select("isin, amfi_code")
+      .in("isin", isins)
+      .eq("asset_class", "mutual_fund")
+      .not("amfi_code", "is", null);
     if (error) throw new Error("fund code lookup failed");
     return new Map((data ?? []).map((a) => [a.isin as string, a.amfi_code as string]));
   },
