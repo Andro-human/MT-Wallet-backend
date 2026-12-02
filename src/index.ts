@@ -138,6 +138,10 @@ async function main() {
     process.exit(1);
   });
 
+  if (!env.cdslAccountSecret) {
+    console.error("[startup] CDSL_ACCOUNT_SECRET is not set: CDSL statements, uploaded or mailed, will be refused.");
+  }
+
   // Everything below writes to the production database and Gmail state, and
   // needs production-only secrets such as GROWW_PDF_PASSWORD. A dev server
   // that runs it races Azure for the same work and fails what it claims.

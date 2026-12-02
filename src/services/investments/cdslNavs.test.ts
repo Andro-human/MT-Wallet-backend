@@ -21,10 +21,14 @@ test("a credit takes the latest NAV strictly before it, a redemption its own day
 function deps(rows: UncheckedMovement[], over: Partial<CdslNavDeps> = {}) {
   const saved: { id: string; nav: string | null; nav_date: string | null }[] = [];
   const after: string[][] = [];
+  const attempted: string[] = [];
   const d: CdslNavDeps = {
+    candidatesDue: async () => true,
+    candidatesChecked: async () => {},
     fundCandidates: async () => [],
     createFunds: async () => {},
     unchecked: async () => rows,
+    markAttempted: async (ids) => void attempted.push(...ids),
     knownCodes: async () => new Map([["INF000A01AA1", "100001"]]),
     fetchNavAll: async () => "100002;INF000B01BB2;-;Fund B Direct Growth;20.5;29-Sep-2026",
     mfapi: async (code) => (code === "100001" ? SERIES : [{ date: "2026-09-29", price: "20.500000" }]),
@@ -33,7 +37,7 @@ function deps(rows: UncheckedMovement[], over: Partial<CdslNavDeps> = {}) {
     sleep: async () => {},
     ...over,
   };
-  return { d, saved, after };
+  return { d, saved, after, attempted };
 }
 
 const row = (id: string, isin: string, txn_date: string, kind: UncheckedMovement["kind"] = "settlement_credit"): UncheckedMovement => ({
@@ -45,7 +49,7 @@ const row = (id: string, isin: string, txn_date: string, kind: UncheckedMovement
 });
 
 test("prices rows by the asset's code, else AMFI's file, and leaves unpublished NAVs for later", async () => {
-  const { d, saved, after } = deps([
+  const { d, saved, after, attempted } = deps([
     row("1", "INF000A01AA1", "2026-09-28"),
     row("2", "INF000B01BB2", "2026-09-30"),
     row("3", "INF000A01AA1", "2026-10-02", "redemption"),
@@ -59,6 +63,7 @@ test("prices rows by the asset's code, else AMFI's file, and leaves unpublished 
   ]);
   assert.deepEqual(r, { created: 0, checked: 3, priced: 2 });
   assert.deepEqual(after, [["u1"]]);
+  assert.deepEqual(attempted, ["3"]);
 });
 
 test("creates funds CDSL holds that AMFI files as funds, never ETFs", async () => {
@@ -99,14 +104,44 @@ test("an ETF row is marked checked without fetching its NAV", async () => {
   assert.deepEqual(saved, [{ id: "1", nav: null, nav_date: null }]);
 });
 
-test("a failed fetch leaves the scheme's rows unchecked", async () => {
-  const { d, saved } = deps([row("1", "INF000A01AA1", "2026-09-28")], {
+test("a failed fetch leaves the scheme's rows unchecked, even when old, and records the attempt", async () => {
+  const { d, saved, attempted } = deps([row("1", "INF000A01AA1", "2026-09-28")], {
     mfapi: async () => {
       throw new Error("down");
     },
   });
-  await fillCdslNavs(d);
+  await fillCdslNavs(d, new Date("2026-12-01T00:00:00Z"));
   assert.deepEqual(saved, []);
+  assert.deepEqual(attempted, ["1"]);
+});
+
+test("a scheme whose fetched NAVs stop short of a movement over ten days old is given up on", async () => {
+  const movements = [row("1", "INF000A01AA1", "2026-10-02", "redemption")];
+  const recent = deps(movements);
+  await fillCdslNavs(recent.d, new Date("2026-10-12T00:00:00Z"));
+  assert.deepEqual(recent.saved, []);
+  assert.deepEqual(recent.attempted, ["1"]);
+
+  const old = deps(movements);
+  await fillCdslNavs(old.d, new Date("2026-10-13T00:00:00Z"));
+  assert.deepEqual(old.saved, [{ id: "1", nav: null, nav_date: null }]);
+  assert.deepEqual(old.attempted, []);
+});
+
+test("fund candidates are looked up only when due", async () => {
+  let looked = 0;
+  let marked = 0;
+  const { d } = deps([], {
+    candidatesDue: async () => false,
+    candidatesChecked: async () => void marked++,
+    fundCandidates: async () => {
+      looked += 1;
+      return [];
+    },
+  });
+  await fillCdslNavs(d);
+  assert.equal(looked, 0);
+  assert.equal(marked, 0);
 });
 
 test("movements after an asset's last ledger row count toward its held months", () => {
@@ -121,4 +156,38 @@ test("movements after an asset's last ledger row count toward its held months", 
     withDepositoryUnits(ledger, depository).map((r) => `${r.asset_id}@${r.txn_date}`),
     ["a@2026-05-10", "a@2026-05-11", "a@2026-06-11", "b@2026-06-11"],
   );
+});
+
+test("during an AMFI outage rows needing AMFI's code are retried later, not checked empty", async () => {
+  const { d, saved, attempted } = deps([row("1", "INF000B01BB2", "2026-09-30"), row("2", "INF000A01AA1", "2026-09-28")], {
+    fetchNavAll: async () => {
+      throw new Error("AMFI down");
+    },
+  });
+  await fillCdslNavs(d, new Date("2026-10-03T00:00:00Z"));
+  assert.deepEqual(attempted, ["1"]);
+  assert.deepEqual(saved, [{ id: "2", nav: "11.000000", nav_date: "2026-09-25" }]);
+});
+
+test("a scheme AMFI still publishes is not given up on while mfapi lags", async () => {
+  const { d, saved, attempted } = deps([row("1", "INF000B01BB2", "2026-10-02", "redemption")], {
+    fetchNavAll: async () => "100002;INF000B01BB2;-;Fund B Direct Growth;20.5;20-Oct-2026",
+    mfapi: async () => [{ date: "2026-09-29", price: "20.500000" }],
+  });
+  await fillCdslNavs(d, new Date("2026-10-20T00:00:00Z"));
+  assert.deepEqual(saved, []);
+  assert.deepEqual(attempted, ["1"]);
+});
+
+test("the candidate check is recorded only after it succeeds", async () => {
+  let marked = 0;
+  const { d } = deps([], {
+    fundCandidates: async () => [{ user_id: "u1", isin: "INF000B01BB2", name: "B" }],
+    fetchNavAll: async () => {
+      throw new Error("AMFI down");
+    },
+    candidatesChecked: async () => void marked++,
+  });
+  await assert.rejects(fillCdslNavs(d));
+  assert.equal(marked, 0);
 });

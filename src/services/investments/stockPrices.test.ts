@@ -37,7 +37,7 @@ test("a bhavcopy in an unknown layout is an error, not an empty price list", () 
 const nseFake = (over: Partial<NseDeps> & { status?: Partial<SourceStatus> } = {}) => {
   const calls = { fetches: 0, prices: [] as unknown[], results: [] as (string | null)[] };
   const deps: NseDeps = {
-    listAssets: async () => [{ id: "a1", isin: "INE000A01011", ticker: "SYM", exchange: "NSE" }],
+    listAssets: async () => [{ id: "a1", isin: "INE000A01011", ticker: "SYM", exchange: "NSE", currency: "INR", created_at: "2026-11-01T00:00:00Z" }],
     assetIdsWithAnyPrice: async () => new Set<string>(),
     statuses: async () => (over.status ? [{ source: "nse", lastSuccess: null, lastError: null, ...over.status }] : []),
     fetchCsv: async () => { calls.fetches += 1; return [BHAV_HEADER, bhavRow("INE000A01011", "EQ", "513.20")].join("\n"); },
@@ -64,10 +64,27 @@ test("NSE is not downloaded again within six hours once everything is priced", a
   assert.equal(calls.fetches, 0);
 });
 
-test("an ISIN NSE does not list is retried at most hourly, not every tick", async () => {
-  const { deps, calls } = nseFake({ status: { lastSuccess: new Date("2026-12-01T11:30:00Z") } });
+test("an ISIN NSE does not list is not downloaded again once tried", async () => {
+  const { deps, calls } = nseFake({ status: { lastSuccess: new Date("2026-12-01T09:00:00Z") } });
   assert.equal((await refreshNsePrices(deps)).fetched, false);
   assert.equal(calls.fetches, 0);
+});
+
+test("a stock imported since the last download gets one", async () => {
+  const { deps, calls } = nseFake({
+    status: { lastSuccess: new Date("2026-12-01T11:30:00Z") },
+    listAssets: async () => [{ id: "a1", isin: "INE000A01011", ticker: "SYM", exchange: "NSE", currency: "INR", created_at: "2026-12-01T11:45:00Z" }],
+  });
+  assert.equal((await refreshNsePrices(deps)).fetched, true);
+  assert.equal(calls.fetches, 1);
+});
+
+test("after a failed download NSE waits an hour instead of retrying every tick", async () => {
+  const failing = { status: { lastSuccess: new Date("2026-11-30T12:00:00Z"), lastError: new Date("2026-12-01T11:20:00Z") }, assetIdsWithAnyPrice: async () => new Set(["a1"]) };
+  const soon = nseFake(failing);
+  assert.equal((await refreshNsePrices(soon.deps)).fetched, false);
+  const later = nseFake({ ...failing, now: () => new Date("2026-12-01T12:21:00Z") });
+  assert.equal((await refreshNsePrices(later.deps)).fetched, true);
 });
 
 test("a failed NSE download is recorded and stored prices are left alone", async () => {
@@ -97,17 +114,18 @@ test("London listings use Alpha Vantage's .LON suffix", () => {
   assert.equal(alphaSymbol("ACME", "US"), "ACME");
 });
 
-const alphaFake = (over: Partial<AlphaDeps> & { statusRows?: SourceStatus[]; at?: string } = {}) => {
+const alphaFake = (over: Partial<AlphaDeps> & { statusRows?: SourceStatus[]; at?: string; usedToday?: number } = {}) => {
   const calls = {
     symbols: [] as string[],
     prices: [] as { asset_id: string; currency?: string }[],
     results: [] as [string, string | null][],
     sleeps: [] as number[],
+    counted: over.usedToday ?? 0,
   };
   const deps: AlphaDeps = {
     listAssets: async () => [
-      { id: "nvda", isin: null, ticker: "ACME", exchange: "US" },
-      { id: "wrld", isin: null, ticker: "WRLD", exchange: "LSE" },
+      { id: "nvda", isin: null, ticker: "ACME", exchange: "US", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
+      { id: "wrld", isin: null, ticker: "WRLD", exchange: "LSE", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
     ],
     assetIdsWithAnyPrice: async () => new Set<string>(),
     statuses: async () => over.statusRows ?? [],
@@ -118,7 +136,8 @@ const alphaFake = (over: Partial<AlphaDeps> & { statusRows?: SourceStatus[]; at?
     upsertPrices: async (rows) => { calls.prices.push(...rows); },
     recordResult: async (s, e) => { calls.results.push([s, e]); },
     hasKey: () => true,
-    claimLease: async () => true,
+    claimLease: async () => "lease-token",
+    countCall: async () => ++calls.counted,
     sleep: async (ms) => { calls.sleeps.push(ms); },
     now: () => new Date(over.at ?? "2026-12-01T23:00:00Z"),
     ...over,
@@ -135,7 +154,7 @@ test("each ticker is priced once a day after the close, in dollars, with calls s
 });
 
 test("only one backend instance runs the job at a time", async () => {
-  const { deps, calls } = alphaFake({ claimLease: async () => false });
+  const { deps, calls } = alphaFake({ claimLease: async () => null });
   assert.deepEqual(await refreshAlphaPrices(deps), { calls: 0, priced: 0 });
   assert.equal(calls.symbols.length, 0);
 });
@@ -211,14 +230,35 @@ test("the refusal recorded before this fix does not block the day", async () => 
 });
 
 test("the daily call budget is never exceeded", async () => {
-  const tried: SourceStatus[] = Array.from({ length: 19 }, (_, i) => ({
-    source: `alphavantage:T${i}`,
-    lastSuccess: new Date("2026-12-01T22:05:00Z"),
-    lastError: null,
-  }));
-  const { deps, calls } = alphaFake({ statusRows: tried });
+  const { deps, calls } = alphaFake({ usedToday: 19 });
   assert.equal((await refreshAlphaPrices(deps)).calls, 1);
   assert.equal(calls.symbols.length, 1);
+});
+
+test("a refused call still counts against the day's budget", async () => {
+  const burst = alphaFake({
+    fetchDaily: async (s) => { burst.calls.symbols.push(s); return { Information: "Burst pattern detected" }; },
+  });
+  await refreshAlphaPrices(burst.deps);
+  assert.equal(burst.calls.counted, 1);
+});
+
+test("without a working call counter no call is made", async () => {
+  const { deps, calls } = alphaFake({ countCall: async () => { throw new Error("api call count failed"); } });
+  await assert.rejects(refreshAlphaPrices(deps), /count failed/);
+  assert.equal(calls.symbols.length, 0);
+});
+
+test("tickers go in order of their last attempt, so a failing one does not starve the rest", async () => {
+  const { deps, calls } = alphaFake({
+    statusRows: [
+      { source: "alphavantage:ACME", lastSuccess: null, lastError: new Date("2026-11-30T22:05:00Z") },
+      { source: "alphavantage:WRLD.LON", lastSuccess: new Date("2026-11-29T22:05:00Z"), lastError: null },
+    ],
+    usedToday: 19,
+  });
+  await refreshAlphaPrices(deps);
+  assert.deepEqual(calls.symbols, ["WRLD.LON"]);
 });
 
 test("without an API key nothing is called", async () => {

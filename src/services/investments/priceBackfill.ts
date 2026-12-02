@@ -98,13 +98,19 @@ export function withDepositoryUnits(ledger: LedgerUnits[], depository: LedgerUni
   return [...ledger, ...depository.filter((r) => r.txn_date > (lastLedger.get(r.asset_id) ?? ""))];
 }
 
-/** The last point inside each month, from a series in any order. */
+/**
+ * The last point inside each month's last MONTH_END_WINDOW_DAYS days, from a
+ * series in any order. A series that ends inside a month (a fund merged or
+ * wound up) keeps its last point for that month wherever it falls.
+ */
 export function lastInMonth(series: PricePoint[], months: string[]): Map<string, PricePoint> {
   const wanted = new Set(months);
+  const end = series.reduce((m, p) => (p.date > m ? p.date : m), "");
   const out = new Map<string, PricePoint>();
   for (const p of series) {
     const month = p.date.slice(0, 7);
     if (!wanted.has(month)) continue;
+    if (!pricesItsMonth(p.date) && p.date !== end) continue;
     const seen = out.get(month);
     if (!seen || p.date > seen.date) out.set(month, p);
   }
@@ -128,19 +134,40 @@ export function parseMfapi(body: unknown): PricePoint[] {
   return out;
 }
 
-/** Daily closes from a Yahoo v8 chart reply, dated in the exchange's own time zone. Empty if the currency differs. */
+/**
+ * Daily closes from a Yahoo v8 chart reply, dated in the exchange's own time
+ * zone. Empty if the currency differs. Yahoo's closes are split-adjusted while
+ * the ledger holds the units actually owned, so each close before a split is
+ * multiplied back by that split's ratio; the split day's close is already in
+ * post-split units.
+ */
 export function parseYahooHistory(body: unknown, currency: string): PricePoint[] {
   const result = (body as {
-    chart?: { result?: { meta?: { currency?: string; exchangeTimezoneName?: string }; timestamp?: number[]; indicators?: { quote?: { close?: (number | null)[] }[] } }[] };
+    chart?: {
+      result?: {
+        meta?: { currency?: string; exchangeTimezoneName?: string };
+        timestamp?: number[];
+        indicators?: { quote?: { close?: (number | null)[] }[] };
+        events?: { splits?: Record<string, { date?: number; numerator?: number; denominator?: number }> };
+      }[];
+    };
   })?.chart?.result?.[0];
   const meta = result?.meta;
   if (!meta || meta.currency !== currency || !meta.exchangeTimezoneName) return [];
   const closes = result?.indicators?.quote?.[0]?.close ?? [];
   const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: meta.exchangeTimezoneName });
+  const splits = Object.values(result?.events?.splits ?? {}).flatMap((s) =>
+    typeof s.date === "number" && Number(s.numerator) > 0 && Number(s.denominator) > 0
+      ? [{ date: fmt.format(new Date(s.date * 1000)), ratio: Number(s.numerator) / Number(s.denominator) }]
+      : [],
+  );
   const out: PricePoint[] = [];
   (result?.timestamp ?? []).forEach((t, i) => {
-    const price = typeof closes[i] === "number" ? roundDecimal(String(closes[i]), 6) : null;
-    if (price && Number(price) > 0) out.push({ date: fmt.format(new Date(t * 1000)), price });
+    if (typeof closes[i] !== "number") return;
+    const date = fmt.format(new Date(t * 1000));
+    const factor = splits.reduce((f, s) => (s.date > date ? f * s.ratio : f), 1);
+    const price = roundDecimal(String(closes[i]! * factor), 6);
+    if (price && Number(price) > 0) out.push({ date, price });
   });
   return out;
 }
@@ -224,7 +251,7 @@ async function fetchYahooHistory(symbol: string, from: string, currency: string)
   for (const host of ["query1", "query2"]) {
     try {
       const body = await getJson(
-        `https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&period1=${period1}&period2=${period2}`,
+        `https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&period1=${period1}&period2=${period2}&events=split`,
         { "User-Agent": "Mozilla/5.0" },
       );
       return parseYahooHistory(body, currency);
@@ -287,9 +314,14 @@ export async function planBackfill(deps: BackfillDeps, today: string, onlyAssetI
   );
   const ids = assets.map((a) => a.id);
   const held = heldMonths(withDepositoryUnits(await deps.ledger(ids), (await deps.depository?.(ids)) ?? []), lastMonth);
+  const existing = await deps.existingPriceDates(ids);
+  const lastStored = new Map<string, string>();
+  for (const r of existing) {
+    if (r.price_date > (lastStored.get(r.asset_id) ?? "")) lastStored.set(r.asset_id, r.price_date);
+  }
   const pricedMonths = new Map<string, Set<string>>();
-  for (const r of await deps.existingPriceDates(ids)) {
-    if (!pricesItsMonth(r.price_date)) continue;
+  for (const r of existing) {
+    if (!pricesItsMonth(r.price_date) && r.price_date !== lastStored.get(r.asset_id)) continue;
     const set = pricedMonths.get(r.asset_id) ?? new Set();
     set.add(r.price_date.slice(0, 7));
     pricedMonths.set(r.asset_id, set);
@@ -397,12 +429,11 @@ async function pageAll<T>(build: (from: number) => PromiseLike<{ data: T[] | nul
 }
 
 export const liveBackfillDeps = (log: (line: string) => void, userId?: string): BackfillDeps => ({
-  listAssets: async () => {
-    const query = supabase.from("assets").select("id, asset_class, name, isin, amfi_code, ticker, exchange, currency");
-    const { data, error } = await (userId ? query.eq("user_id", userId) : query);
-    if (error) throw new Error(`asset lookup failed: ${error.message}`);
-    return (data ?? []) as HistoryAsset[];
-  },
+  listAssets: () =>
+    pageAll<HistoryAsset>((from) => {
+      const query = supabase.from("assets").select("id, asset_class, name, isin, amfi_code, ticker, exchange, currency");
+      return (userId ? query.eq("user_id", userId) : query).order("id").range(from, from + PAGE - 1);
+    }),
   ledger: (ids) =>
     pageAll<LedgerUnits>((from) =>
       supabase.from("asset_transactions").select("asset_id, txn_date, units").in("asset_id", ids).order("id").range(from, from + PAGE - 1),
@@ -428,7 +459,13 @@ export const liveBackfillDeps = (log: (line: string) => void, userId?: string): 
   },
   existingPriceDates: (ids) =>
     pageAll<{ asset_id: string; price_date: string }>((from) =>
-      supabase.from("asset_prices").select("asset_id, price_date").in("asset_id", ids).order("asset_id").order("price_date").range(from, from + PAGE - 1),
+      supabase
+        .from("asset_month_end_prices")
+        .select("asset_id, price_date")
+        .in("asset_id", ids)
+        .order("asset_id")
+        .order("month")
+        .range(from, from + PAGE - 1),
     ),
   mfapi: async (code) => parseMfapi(await getJson(`https://api.mfapi.in/mf/${encodeURIComponent(code)}`)),
   yahoo: fetchYahooHistory,

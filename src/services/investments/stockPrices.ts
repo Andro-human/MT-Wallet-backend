@@ -1,6 +1,7 @@
 import { env } from "../../config/env.js";
 import * as store from "./store.js";
 import { fetchUsdInrRange } from "./fx.js";
+import { lastAttempt, shouldFetch } from "./sourceTiming.js";
 import { roundDecimal } from "./units.js";
 import { unzip } from "./xlsx.js";
 
@@ -10,7 +11,6 @@ const BROWSER_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36";
 
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
-const ageMs = (now: Date, at: Date | null) => (at ? now.getTime() - at.getTime() : Infinity);
 
 // ---------------------------------------------------------------- NSE
 
@@ -50,7 +50,7 @@ async function fetchLatestBhavcopy(today: Date): Promise<string> {
     const day = new Date(today.getTime() + 5.5 * HOUR_MS - back * DAY_MS);
     const ymd = isoDay(day).replace(/-/g, "");
     const url = `https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_${ymd}_F_0000.csv.zip`;
-    const response = await fetch(url, { headers: { "User-Agent": BROWSER_UA } });
+    const response = await fetch(url, { headers: { "User-Agent": BROWSER_UA }, signal: AbortSignal.timeout(30_000) });
     if (response.status === 404) continue;
     if (!response.ok) throw new Error(`NSE bhavcopy returned HTTP ${response.status}`);
     const entries = unzip(new Uint8Array(await response.arrayBuffer()));
@@ -81,28 +81,21 @@ const nseDefaults: NseDeps = {
   now: () => new Date(),
 };
 
-/**
- * Fetches when the last success is over 6 hours old, or when a stock has no
- * price yet and nothing was tried in the last hour. The hour keeps an ISIN
- * NSE does not list from causing a download every tick.
- */
+/** Fetches when the last success is over 6 hours old, or when a stock was added since the last attempt. */
 export async function refreshNsePrices(deps: NseDeps = nseDefaults, force = false): Promise<{ fetched: boolean; priced: number; missing: number }> {
+  const now = deps.now();
   const assets = (await deps.listAssets("nse")).filter((a) => a.isin);
   if (assets.length === 0) return { fetched: false, priced: 0, missing: 0 };
-  const now = deps.now();
   const [status] = (await deps.statuses("nse")).filter((s) => s.source === "nse");
-  const lastTry = Math.min(ageMs(now, status?.lastSuccess ?? null), ageMs(now, status?.lastError ?? null));
   const priced = await deps.assetIdsWithAnyPrice(assets.map((a) => a.id));
-  const stale = ageMs(now, status?.lastSuccess ?? null) > 6 * HOUR_MS;
-  const unpricedDue = assets.some((a) => !priced.has(a.id)) && lastTry > HOUR_MS;
-  if (!force && !stale && !unpricedDue) return { fetched: false, priced: 0, missing: 0 };
+  if (!shouldFetch({ status, now, intervalMs: 6 * HOUR_MS, force, assets, priced })) return { fetched: false, priced: 0, missing: 0 };
 
   let prices: Map<string, NsePrice>;
   try {
     prices = parseBhavcopy(await deps.fetchCsv(now));
     if (prices.size === 0) throw new Error("NSE bhavcopy had no readable rows");
   } catch (err) {
-    await deps.recordResult("nse", (err as Error).message);
+    await deps.recordResult("nse", (err as Error).message, now);
     throw err;
   }
   const rows = assets.flatMap((a) => {
@@ -110,7 +103,7 @@ export async function refreshNsePrices(deps: NseDeps = nseDefaults, force = fals
     return p ? [{ asset_id: a.id, price_date: p.date, price: p.price, source: "nse", currency: "INR" }] : [];
   });
   await deps.upsertPrices(rows);
-  await deps.recordResult("nse", null);
+  await deps.recordResult("nse", null, now);
   return { fetched: true, priced: rows.length, missing: assets.length - rows.length };
 }
 
@@ -154,7 +147,7 @@ export const alphaSymbol = (ticker: string, exchange: string | null) =>
 
 async function fetchAlphaDaily(symbol: string): Promise<unknown> {
   const url = `https://www.alphavantage.co/query?function=TIME_SERIES_DAILY&symbol=${encodeURIComponent(symbol)}&apikey=${encodeURIComponent(env.alphaVantageApiKey)}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`Alpha Vantage returned HTTP ${response.status}`);
   return response.json();
 }
@@ -168,6 +161,8 @@ export interface AlphaDeps {
   recordResult: typeof store.recordSourceResult;
   hasKey: () => boolean;
   claimLease: typeof store.claimLease;
+  /** Adds one call to the UTC day's count and returns the new count. */
+  countCall: (day: string) => Promise<number>;
   sleep: (ms: number) => Promise<void>;
   now: () => Date;
 }
@@ -181,6 +176,7 @@ const alphaDefaults: AlphaDeps = {
   recordResult: store.recordSourceResult,
   hasKey: () => env.alphaVantageApiKey !== "",
   claimLease: store.claimLease,
+  countCall: (day) => store.countApiCall("alphavantage", day),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now: () => new Date(),
 };
@@ -188,9 +184,10 @@ const alphaDefaults: AlphaDeps = {
 /**
  * One call per ticker after each day's close, plus one earlier call for a
  * ticker that has never been priced; that early call does not use up the
- * after-close one, or the day's close is never fetched. Calls are counted from the
- * per-ticker status rows, so a restart cannot spend the quota twice, and a
- * rate-limit reply stops the run for the day.
+ * after-close one, or the day's close is never fetched. Every request is
+ * counted in the database before it is sent, so restarts, both instances and
+ * refused calls all spend the same daily budget; a rate-limit reply stops the
+ * run. Tickers go in order of their last attempt, so none is starved.
  */
 export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promise<{ calls: number; priced: number }> {
   if (!deps.hasKey()) return { calls: 0, priced: 0 };
@@ -205,30 +202,34 @@ export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promi
   const limitedToday = statuses.some(
     (s) => s.source === "alphavantage" && s.lastError && isoDay(s.lastError) === today && s.lastErrorMessage === DAILY_LIMIT_ERROR,
   );
-  let budget = ALPHA_DAILY_CALLS - statuses.filter((s) => s.source !== "alphavantage" && triedToday(s)).length;
-  if (limitedToday || budget <= 0) return { calls: 0, priced: 0 };
+  if (limitedToday) return { calls: 0, priced: 0 };
 
   const priced = await deps.assetIdsWithAnyPrice(assets.map((a) => a.id));
   const closeMark = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), ALPHA_AFTER_UTC_HOUR);
   const afterClose = now.getTime() >= closeMark;
   const triedSinceClose = (s: store.SourceStatus) =>
     (s.lastSuccess !== null && s.lastSuccess.getTime() >= closeMark) || (s.lastError !== null && s.lastError.getTime() >= closeMark);
-  const due = assets.filter((asset) => {
-    const status = statuses.find((s) => s.source === `alphavantage:${alphaSymbol(asset.ticker!, asset.exchange)}`);
-    if (afterClose) return !(status && triedSinceClose(status));
-    return !priced.has(asset.id) && !(status && triedToday(status));
-  });
-  if (due.length === 0 || !(await deps.claimLease("alphavantage", ALPHA_LEASE_MS))) return { calls: 0, priced: 0 };
+  const statusOf = (asset: store.PricedAsset) =>
+    statuses.find((s) => s.source === `alphavantage:${alphaSymbol(asset.ticker!, asset.exchange)}`);
+  const due = assets
+    .filter((asset) => {
+      const status = statusOf(asset);
+      if (afterClose) return !(status && triedSinceClose(status));
+      return !priced.has(asset.id) && !(status && triedToday(status));
+    })
+    .map((asset) => ({ asset, tried: lastAttempt(statusOf(asset)) }))
+    .sort((a, b) => a.tried - b.tried)
+    .map((d) => d.asset);
+  if (due.length === 0) return { calls: 0, priced: 0 };
+  if (!(await deps.claimLease("alphavantage", ALPHA_LEASE_MS))) return { calls: 0, priced: 0 };
 
   let calls = 0;
   let pricedCount = 0;
   for (const asset of due) {
     const symbol = alphaSymbol(asset.ticker!, asset.exchange);
     const key = `alphavantage:${symbol}`;
-    if (budget <= 0) break;
-
     if (calls > 0) await deps.sleep(ALPHA_CALL_SPACING_MS);
-    budget -= 1;
+    if ((await deps.countCall(today)) > ALPHA_DAILY_CALLS) break;
     calls += 1;
     let result: AlphaResult;
     try {
@@ -278,16 +279,16 @@ export async function refreshUsdInr(deps: FxRefreshDeps = fxDefaults, force = fa
   if (!(await deps.hasUsdAssets())) return { fetched: false, saved: 0 };
   const now = deps.now();
   const [status] = (await deps.statuses("frankfurter")).filter((s) => s.source === "frankfurter");
-  if (!force && ageMs(now, status?.lastSuccess ?? null) < 6 * HOUR_MS) return { fetched: false, saved: 0 };
+  if (!shouldFetch({ status, now, intervalMs: 6 * HOUR_MS, force })) return { fetched: false, saved: 0 };
   try {
     const published = await deps.fetchRange(isoDay(new Date(now.getTime() - 14 * DAY_MS)), isoDay(now));
     await deps.save(
       [...published].map(([rate_date, inr_per_unit]) => ({ currency: "USD", rate_date, inr_per_unit, source: "frankfurter" })),
     );
-    await deps.recordResult("frankfurter", null);
+    await deps.recordResult("frankfurter", null, now);
     return { fetched: true, saved: published.size };
   } catch (err) {
-    await deps.recordResult("frankfurter", (err as Error).message);
+    await deps.recordResult("frankfurter", (err as Error).message, now);
     throw err;
   }
 }

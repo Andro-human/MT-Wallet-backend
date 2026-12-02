@@ -46,15 +46,21 @@ test("ETF headings are told apart from index funds and fund of funds", () => {
   );
 });
 
+const ADDED = "2026-11-01T00:00:00Z";
+
+const status = (lastSuccess: string | null, lastError: string | null = null) => async () => [
+  { source: "amfi", lastSuccess: lastSuccess ? new Date(lastSuccess) : null, lastError: lastError ? new Date(lastError) : null },
+];
+
 function fakeDeps(overrides: Partial<NavRefreshDeps> = {}) {
   const calls = { fetches: 0, prices: [] as unknown[], identities: [] as { amfi_code: string; name: string }[], results: [] as (string | null)[] };
   const deps: NavRefreshDeps = {
     listFunds: async () => [
-      { id: "a1", isin: "INF000A01011", amfi_code: null, name: "Example FlexiCap Fund-Direct" },
-      { id: "a2", isin: "INF000Z09999", amfi_code: null, name: "Unknown Fund" },
+      { id: "a1", isin: "INF000A01011", amfi_code: null, name: "Example FlexiCap Fund-Direct", created_at: ADDED },
+      { id: "a2", isin: "INF000Z09999", amfi_code: null, name: "Unknown Fund", created_at: ADDED },
     ],
     assetIdsWithAnyPrice: async () => new Set<string>(),
-    lastSuccess: async () => null,
+    statuses: async () => [],
     fetchNavAll: async () => { calls.fetches += 1; return FILE; },
     upsertPrices: async (rows) => { calls.prices.push(...rows); },
     setFundIdentity: async (_id, identity) => { calls.identities.push(identity); },
@@ -77,7 +83,7 @@ test("held funds get the latest NAV, AMFI code and AMFI name; unknown ISINs are 
 test("a fund already carrying AMFI's code and name is not rewritten", async () => {
   const { deps, calls } = fakeDeps({
     listFunds: async () => [
-      { id: "a1", isin: "INF000A01011", amfi_code: "100001", name: "Example Flexi Cap Fund" },
+      { id: "a1", isin: "INF000A01011", amfi_code: "100001", name: "Example Flexi Cap Fund", created_at: ADDED },
     ],
   });
   await refreshMutualFundNavs(deps);
@@ -87,28 +93,56 @@ test("a fund already carrying AMFI's code and name is not rewritten", async () =
 test("nothing is fetched when every fund is priced and the last fetch was recent", async () => {
   const { deps, calls } = fakeDeps({
     assetIdsWithAnyPrice: async () => new Set(["a1", "a2"]),
-    lastSuccess: async () => new Date("2026-12-01T03:00:00Z"),
+    statuses: status("2026-12-01T03:00:00Z"),
   });
   assert.equal((await refreshMutualFundNavs(deps)).fetched, false);
   assert.equal(calls.fetches, 0);
 });
 
-test("a newly imported fund with no price forces a fetch even when recent", async () => {
+test("a fund imported since the last fetch, with no price, gets a fetch even when recent", async () => {
   const { deps, calls } = fakeDeps({
+    listFunds: async () => [
+      { id: "a1", isin: "INF000A01011", amfi_code: null, name: "Example", created_at: ADDED },
+      { id: "a2", isin: "INF000Z09999", amfi_code: null, name: "New", created_at: "2026-12-01T05:59:30Z" },
+    ],
     assetIdsWithAnyPrice: async () => new Set(["a1"]),
-    lastSuccess: async () => new Date("2026-12-01T05:59:00Z"),
+    statuses: status("2026-12-01T05:59:00Z"),
   });
   await refreshMutualFundNavs(deps);
   assert.equal(calls.fetches, 1);
 });
 
+test("a fund AMFI does not list is not fetched again once tried", async () => {
+  const { deps, calls } = fakeDeps({
+    assetIdsWithAnyPrice: async () => new Set(["a1"]),
+    statuses: status("2026-12-01T05:00:00Z"),
+  });
+  assert.equal((await refreshMutualFundNavs(deps)).fetched, false);
+  assert.equal(calls.fetches, 0);
+});
+
 test("a stale last fetch is caught up", async () => {
   const { deps, calls } = fakeDeps({
     assetIdsWithAnyPrice: async () => new Set(["a1", "a2"]),
-    lastSuccess: async () => new Date("2026-11-28T06:00:00Z"),
+    statuses: status("2026-11-28T06:00:00Z"),
   });
   await refreshMutualFundNavs(deps);
   assert.equal(calls.fetches, 1);
+});
+
+test("after a failure the next fetch waits an hour, then goes ahead", async () => {
+  const failing = { assetIdsWithAnyPrice: async () => new Set(["a1", "a2"]), statuses: status("2026-11-28T06:00:00Z", "2026-12-01T05:30:00Z") };
+  const soon = fakeDeps(failing);
+  assert.equal((await refreshMutualFundNavs(soon.deps)).fetched, false);
+  const later = fakeDeps({ ...failing, now: () => new Date("2026-12-01T06:31:00Z") });
+  assert.equal((await refreshMutualFundNavs(later.deps)).fetched, true);
+});
+
+test("a forced fetch skips a source tried in the last ten minutes", async () => {
+  const recent = fakeDeps({ assetIdsWithAnyPrice: async () => new Set(["a1", "a2"]), statuses: status("2026-12-01T05:55:00Z") });
+  assert.equal((await refreshMutualFundNavs(recent.deps, true)).fetched, false);
+  const older = fakeDeps({ assetIdsWithAnyPrice: async () => new Set(["a1", "a2"]), statuses: status("2026-12-01T05:45:00Z") });
+  assert.equal((await refreshMutualFundNavs(older.deps, true)).fetched, true);
 });
 
 test("a failed fetch records the error and leaves stored prices alone", async () => {
@@ -122,4 +156,22 @@ test("no funds means no fetch", async () => {
   const { deps, calls } = fakeDeps({ listFunds: async () => [] });
   assert.equal((await refreshMutualFundNavs(deps)).fetched, false);
   assert.equal(calls.fetches, 0);
+});
+
+test("a new fund whose first fetch failed is retried once the hour's wait is over", async () => {
+  const newFund = {
+    listFunds: async () => [{ id: "a2", isin: "INF000A01011", amfi_code: null, name: "New", created_at: "2026-12-01T03:00:00Z" }],
+    statuses: status("2026-12-01T02:00:00Z", "2026-12-01T03:00:05Z"),
+  };
+  const waiting = fakeDeps({ ...newFund, now: () => new Date("2026-12-01T03:30:00Z") });
+  assert.equal((await refreshMutualFundNavs(waiting.deps)).fetched, false);
+  const after = fakeDeps({ ...newFund, now: () => new Date("2026-12-01T04:01:00Z") });
+  assert.equal((await refreshMutualFundNavs(after.deps)).fetched, true);
+});
+
+test("the attempt is recorded at the time the run started", async () => {
+  const at: Date[] = [];
+  const { deps } = fakeDeps({ recordResult: async (_s, _e, when) => void at.push(when!) });
+  await refreshMutualFundNavs(deps);
+  assert.deepEqual(at, [new Date("2026-12-01T06:00:00Z")]);
 });

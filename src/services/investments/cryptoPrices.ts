@@ -1,3 +1,4 @@
+import { shouldFetch } from "./sourceTiming.js";
 import * as store from "./store.js";
 import { multiplyDecimal, roundDecimal } from "./units.js";
 
@@ -79,33 +80,28 @@ const defaults: CryptoDeps = {
   now: () => new Date(),
 };
 
-const ageMs = (now: Date, at: Date | null) => (at ? now.getTime() - at.getTime() : Infinity);
-
 /**
- * Fetches when the last success is over 6 hours old, or when a coin has no
- * price yet and nothing was tried in the last hour. `force` skips the wait,
- * for the refresh right after an import.
+ * Fetches when the last success is over 6 hours old, or when a coin was added
+ * since the last attempt. `force` skips the wait, for the refresh right after
+ * an import, unless the source was tried in the last few minutes.
  */
 export async function refreshCryptoPrices(
   deps: CryptoDeps = defaults,
   force = false,
 ): Promise<{ fetched: boolean; priced: number; missing: number }> {
+  const now = deps.now();
   const assets = (await deps.listAssets(COINDCX_SOURCE_NAME)).filter((a) => a.ticker);
   if (assets.length === 0) return { fetched: false, priced: 0, missing: 0 };
-  const now = deps.now();
   const [status] = (await deps.statuses(COINDCX_SOURCE_NAME)).filter((s) => s.source === COINDCX_SOURCE_NAME);
-  const lastTry = Math.min(ageMs(now, status?.lastSuccess ?? null), ageMs(now, status?.lastError ?? null));
   const priced = await deps.assetIdsWithAnyPrice(assets.map((a) => a.id));
-  const stale = ageMs(now, status?.lastSuccess ?? null) > REFRESH_EVERY_MS;
-  const unpricedDue = assets.some((a) => !priced.has(a.id)) && lastTry > HOUR_MS;
-  if (!force && !stale && !unpricedDue) return { fetched: false, priced: 0, missing: 0 };
+  if (!shouldFetch({ status, now, intervalMs: REFRESH_EVERY_MS, force, assets, priced })) return { fetched: false, priced: 0, missing: 0 };
 
   let quotes: Map<string, TickerQuote>;
   try {
     quotes = new Map((await deps.fetchTicker()).map((q) => [String(q.market).toUpperCase(), q]));
     if (quotes.size === 0) throw new Error("CoinDCX ticker was empty");
   } catch (err) {
-    await deps.recordResult(COINDCX_SOURCE_NAME, (err as Error).message);
+    await deps.recordResult(COINDCX_SOURCE_NAME, (err as Error).message, now);
     throw err;
   }
   const rows = assets.flatMap((a) => {
@@ -113,6 +109,6 @@ export async function refreshCryptoPrices(
     return p ? [{ asset_id: a.id, price_date: p.date, price: p.price, source: COINDCX_SOURCE_NAME, currency: "INR" }] : [];
   });
   await deps.upsertPrices(rows);
-  await deps.recordResult(COINDCX_SOURCE_NAME, null);
+  await deps.recordResult(COINDCX_SOURCE_NAME, null, now);
   return { fetched: true, priced: rows.length, missing: assets.length - rows.length };
 }

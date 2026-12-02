@@ -48,6 +48,36 @@ test("each month takes its last point", () => {
   ]);
 });
 
+test("a mid-month point does not stand in for a month end, unless the series ends there", () => {
+  const series = [
+    { date: "2026-01-12", price: "10" },
+    { date: "2026-02-26", price: "11" },
+    { date: "2026-03-10", price: "12" },
+  ];
+  assert.deepEqual([...lastInMonth(series, ["2026-01", "2026-02", "2026-03"]).keys()], ["2026-02", "2026-03"]);
+});
+
+test("Yahoo closes before a split are put back in the units held then; the split day is not", () => {
+  const at = (d: string) => Date.parse(`${d}T14:30:00Z`) / 1000;
+  const yahoo = {
+    chart: {
+      result: [
+        {
+          meta: { currency: "USD", exchangeTimezoneName: "America/New_York" },
+          timestamp: [at("2026-06-08"), at("2026-06-09"), at("2026-06-10")],
+          indicators: { quote: [{ close: [120, 121, 122] }] },
+          events: { splits: { [at("2026-06-09")]: { date: at("2026-06-09"), numerator: 10, denominator: 1 } } },
+        },
+      ],
+    },
+  };
+  assert.deepEqual(parseYahooHistory(yahoo, "USD"), [
+    { date: "2026-06-08", price: "1200" },
+    { date: "2026-06-09", price: "121" },
+    { date: "2026-06-10", price: "122" },
+  ]);
+});
+
 test("only a row in a month's last week prices that month", () => {
   assert.equal(pricesItsMonth("2026-11-24"), true);
   assert.equal(pricesItsMonth("2026-11-23"), false);
@@ -107,6 +137,7 @@ test("the plan prices only unpriced held months, and reports what it could not f
     existingPriceDates: async () => [
       { asset_id: "fund", price_date: "2026-09-30" },
       { asset_id: "fund", price_date: "2026-10-02" },
+      { asset_id: "fund", price_date: "2026-12-01" },
     ],
     mfapi: async () => [
       { date: "2026-08-29", price: "10" },
@@ -138,4 +169,27 @@ test("the plan prices only unpriced held months, and reports what it could not f
   );
   assert.deepEqual(plan.fx, [{ currency: "USD", rate_date: "2026-10-30", inr_per_unit: "88.5", source: "frankfurter" }]);
   assert.equal(plan.coverage.some((r) => r.asset.id === "fd"), false);
+});
+
+test("a fund whose stored prices end mid-month is not fetched again for that month", async () => {
+  let fetched = 0;
+  const plan = await planBackfill(
+    {
+      listAssets: async () => [{ id: "f", asset_class: "mutual_fund", name: "Merged Fund", isin: "INF000A01AA1", amfi_code: "1", ticker: null, exchange: null, currency: "INR" }],
+      ledger: async () => [{ asset_id: "f", txn_date: "2026-01-05", units: "10" }],
+      existingPriceDates: async () => [
+        { asset_id: "f", price_date: "2026-01-30" },
+        { asset_id: "f", price_date: "2026-02-12" },
+      ],
+      mfapi: async () => { fetched += 1; return []; },
+      yahoo: async () => [],
+      coin: async () => [],
+      bhavcopy: async () => null,
+      usdInr: async () => new Map(),
+      log: () => {},
+    },
+    "2026-03-15",
+  );
+  assert.equal(fetched, 0);
+  assert.deepEqual(plan.coverage[0].missing, []);
 });

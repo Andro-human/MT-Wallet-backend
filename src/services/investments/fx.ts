@@ -11,7 +11,7 @@ const shiftDays = (date: string, days: number) =>
 
 /** USD/INR reference rates published between two dates, keyed by publication date. */
 export async function fetchUsdInrRange(from: string, to: string): Promise<Map<string, string>> {
-  const response = await fetch(`${FRANKFURTER}/${from}..${to}?base=USD&symbols=INR`);
+  const response = await fetch(`${FRANKFURTER}/${from}..${to}?base=USD&symbols=INR`, { signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`Frankfurter returned HTTP ${response.status}`);
   const body = (await response.json()) as { rates?: Record<string, { INR?: number }> };
   const out = new Map<string, string>();
