@@ -182,8 +182,8 @@ const alphaDefaults: AlphaDeps = {
 };
 
 /**
- * One call per ticker after each day's close, plus one earlier call for a
- * ticker that has never been priced; that early call does not use up the
+ * One call per ticker, whoever holds it, after each day's close, plus one
+ * earlier call for a ticker with an unpriced holding; that early call does not use up the
  * after-close one, or the day's close is never fetched. Every request is
  * counted in the database before it is sent, so restarts, both instances and
  * refused calls all spend the same daily budget; a rate-limit reply stops the
@@ -209,24 +209,26 @@ export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promi
   const afterClose = now.getTime() >= closeMark;
   const triedSinceClose = (s: store.SourceStatus) =>
     (s.lastSuccess !== null && s.lastSuccess.getTime() >= closeMark) || (s.lastError !== null && s.lastError.getTime() >= closeMark);
-  const statusOf = (asset: store.PricedAsset) =>
-    statuses.find((s) => s.source === `alphavantage:${alphaSymbol(asset.ticker!, asset.exchange)}`);
-  const due = assets
-    .filter((asset) => {
-      const status = statusOf(asset);
+  const groups = new Map<string, store.PricedAsset[]>();
+  for (const asset of assets) {
+    const symbol = alphaSymbol(asset.ticker!, asset.exchange);
+    groups.set(symbol, [...(groups.get(symbol) ?? []), asset]);
+  }
+  const statusOf = (symbol: string) => statuses.find((s) => s.source === `alphavantage:${symbol}`);
+  const due = [...groups]
+    .filter(([symbol, held]) => {
+      const status = statusOf(symbol);
       if (afterClose) return !(status && triedSinceClose(status));
-      return !priced.has(asset.id) && !(status && triedToday(status));
+      return held.some((a) => !priced.has(a.id)) && !(status && triedToday(status));
     })
-    .map((asset) => ({ asset, tried: lastAttempt(statusOf(asset)) }))
-    .sort((a, b) => a.tried - b.tried)
-    .map((d) => d.asset);
+    .map(([symbol, held]) => ({ symbol, held, tried: lastAttempt(statusOf(symbol)) }))
+    .sort((a, b) => a.tried - b.tried);
   if (due.length === 0) return { calls: 0, priced: 0 };
   if (!(await deps.claimLease("alphavantage", ALPHA_LEASE_MS))) return { calls: 0, priced: 0 };
 
   let calls = 0;
   let pricedCount = 0;
-  for (const asset of due) {
-    const symbol = alphaSymbol(asset.ticker!, asset.exchange);
+  for (const { symbol, held } of due) {
     const key = `alphavantage:${symbol}`;
     if (calls > 0) await deps.sleep(ALPHA_CALL_SPACING_MS);
     if ((await deps.countCall(today)) > ALPHA_DAILY_CALLS) break;
@@ -245,11 +247,14 @@ export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promi
       await deps.recordResult(key, result.message);
       continue;
     }
+    const rows = result.rows;
     await deps.upsertPrices(
-      result.rows.map((r) => ({ asset_id: asset.id, price_date: r.date, price: r.close, source: "alphavantage", currency: "USD" })),
+      held.flatMap((asset) =>
+        rows.map((r) => ({ asset_id: asset.id, price_date: r.date, price: r.close, source: "alphavantage", currency: "USD" })),
+      ),
     );
     await deps.recordResult(key, null);
-    pricedCount += 1;
+    pricedCount += held.length;
   }
   return { calls, priced: pricedCount };
 }

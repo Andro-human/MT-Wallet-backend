@@ -153,6 +153,19 @@ test("each ticker is priced once a day after the close, in dollars, with calls s
   assert.deepEqual(calls.sleeps, [13_000]);
 });
 
+test("a ticker held by two users costs one call, and both holdings get its prices", async () => {
+  const { deps, calls } = alphaFake({
+    listAssets: async () => [
+      { id: "a-user1", isin: null, ticker: "ACME", exchange: "US", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
+      { id: "a-user2", isin: null, ticker: "ACME", exchange: "US", currency: "USD", created_at: "2026-11-02T00:00:00Z" },
+    ],
+  });
+  assert.deepEqual(await refreshAlphaPrices(deps), { calls: 1, priced: 2 });
+  assert.deepEqual(calls.symbols, ["ACME"]);
+  assert.deepEqual(calls.prices.map((p) => p.asset_id).sort(), ["a-user1", "a-user2"]);
+  assert.equal(calls.counted, 1);
+});
+
 test("only one backend instance runs the job at a time", async () => {
   const { deps, calls } = alphaFake({ claimLease: async () => null });
   assert.deepEqual(await refreshAlphaPrices(deps), { calls: 0, priced: 0 });

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { excelDateTime, readFirstSheet, readWorkbook } from "./xlsx.js";
-import { testWorkbook } from "./__fixtures__/zipBuilder.js";
+import { excelDateTime, readFirstSheet, readWorkbook, UnreadableWorkbookError } from "./xlsx.js";
+import { storedZip, testWorkbook } from "./__fixtures__/zipBuilder.js";
 
 const cover = { name: "Cover", rows: ['<c r="A1" t="s"><v>0</v></c>'] };
 const trades = {
@@ -26,4 +26,39 @@ test("an Excel date-time serial reads as its wall-clock date and time, to the se
   assert.deepEqual(excelDateTime("2025-06-10T10:15:00", false), { date: "2025-06-10", time: "10:15:00" });
   assert.equal(excelDateTime(null, false), null);
   assert.equal(excelDateTime("not a date", false), null);
+});
+
+const sheetFiles = (sheetXml: string, extraSheets = "", extraRels = "") => ({
+  "xl/workbook.xml": `<workbook><sheets><sheet name="A" sheetId="1" r:id="rId1"/>${extraSheets}</sheets></workbook>`,
+  "xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>${extraRels}</Relationships>`,
+  "xl/worksheets/sheet1.xml": sheetXml,
+});
+
+test("a zip whose entries inflate past the total budget is refused, however small each entry is", () => {
+  const zeros = "0".repeat(7 * 1024 * 1024);
+  const files: Record<string, string> = sheetFiles("<worksheet><sheetData/></worksheet>");
+  for (let i = 0; i < 6; i++) files[`pad${i}.bin`] = zeros;
+  assert.throws(() => readWorkbook(storedZip(files, { deflate: true })), UnreadableWorkbookError);
+  assert.doesNotThrow(() => readWorkbook(storedZip(sheetFiles("<worksheet><sheetData/></worksheet>"), { deflate: true })));
+});
+
+test("a row number or column past Excel's limits is refused before any padding is built", () => {
+  const bigRow = sheetFiles('<worksheet><sheetData><row r="300000000"><c r="A300000000"><v>1</v></c></row></sheetData></worksheet>');
+  assert.throws(() => readWorkbook(storedZip(bigRow)), UnreadableWorkbookError);
+  const farCell = sheetFiles('<worksheet><sheetData><row r="1"><c r="ZZZZZZ1"><v>1</v></c></row></sheetData></worksheet>');
+  assert.throws(() => readWorkbook(storedZip(farCell)), UnreadableWorkbookError);
+});
+
+test("rows of far-right cells within Excel's limits still stop at the workbook's cell budget", () => {
+  const rows = Array.from({ length: 200 }, (_, i) => `<row r="${i + 1}"><c r="XFD${i + 1}"><v>1</v></c></row>`).join("");
+  assert.throws(() => readWorkbook(storedZip(sheetFiles(`<worksheet><sheetData>${rows}</sheetData></worksheet>`))), UnreadableWorkbookError);
+});
+
+test("two sheets pointing at the same part are refused", () => {
+  const files = sheetFiles(
+    '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>',
+    '<sheet name="B" sheetId="2" r:id="rId2"/>',
+    '<Relationship Id="rId2" Target="worksheets/sheet1.xml"/>',
+  );
+  assert.throws(() => readWorkbook(storedZip(files)), UnreadableWorkbookError);
 });
