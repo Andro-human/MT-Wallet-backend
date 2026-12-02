@@ -186,8 +186,9 @@ const alphaDefaults: AlphaDeps = {
 };
 
 /**
- * One call per ticker per UTC day, after the close, plus one same-day call
- * for a ticker that has never been priced. Calls are counted from the
+ * One call per ticker after each day's close, plus one earlier call for a
+ * ticker that has never been priced; that early call does not use up the
+ * after-close one, or the day's close is never fetched. Calls are counted from the
  * per-ticker status rows, so a restart cannot spend the quota twice, and a
  * rate-limit reply stops the run for the day.
  */
@@ -208,10 +209,14 @@ export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promi
   if (limitedToday || budget <= 0) return { calls: 0, priced: 0 };
 
   const priced = await deps.assetIdsWithAnyPrice(assets.map((a) => a.id));
-  const afterClose = now.getUTCHours() >= ALPHA_AFTER_UTC_HOUR;
+  const closeMark = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), ALPHA_AFTER_UTC_HOUR);
+  const afterClose = now.getTime() >= closeMark;
+  const triedSinceClose = (s: store.SourceStatus) =>
+    (s.lastSuccess !== null && s.lastSuccess.getTime() >= closeMark) || (s.lastError !== null && s.lastError.getTime() >= closeMark);
   const due = assets.filter((asset) => {
     const status = statuses.find((s) => s.source === `alphavantage:${alphaSymbol(asset.ticker!, asset.exchange)}`);
-    return !(status && triedToday(status)) && (afterClose || !priced.has(asset.id));
+    if (afterClose) return !(status && triedSinceClose(status));
+    return !priced.has(asset.id) && !(status && triedToday(status));
   });
   if (due.length === 0 || !(await deps.claimLease("alphavantage", ALPHA_LEASE_MS))) return { calls: 0, priced: 0 };
 

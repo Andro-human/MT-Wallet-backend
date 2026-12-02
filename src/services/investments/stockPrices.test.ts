@@ -157,6 +157,18 @@ test("an unknown ticker costs one call a day, not one per tick", async () => {
   assert.deepEqual(calls.symbols, ["ACME"]);
 });
 
+test("a first pricing earlier in the day does not skip that day's close", async () => {
+  const { deps, calls } = alphaFake({
+    statusRows: [
+      { source: "alphavantage:ACME", lastSuccess: new Date("2026-12-01T00:07:00Z"), lastError: null },
+      { source: "alphavantage:WRLD.LON", lastSuccess: new Date("2026-12-01T00:08:00Z"), lastError: null },
+    ],
+    assetIdsWithAnyPrice: async () => new Set(["nvda", "wrld"]),
+  });
+  await refreshAlphaPrices(deps);
+  assert.deepEqual(calls.symbols, ["ACME", "WRLD.LON"]);
+});
+
 test("before the close only never-priced tickers are fetched", async () => {
   const { deps, calls } = alphaFake({ at: "2026-12-01T15:00:00Z", assetIdsWithAnyPrice: async () => new Set(["nvda"]) });
   await refreshAlphaPrices(deps);
