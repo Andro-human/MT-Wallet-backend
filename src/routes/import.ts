@@ -47,7 +47,7 @@ function parseAccount(account: string): {
     return { account_last4: null, bank_name: "Simpl" };
   }
 
-  // "HDFC credit 1234", "ICICI credit 1234", "Axis credit 1234"
+  // "HDFC credit 1111", "ICICI credit 2222", "Axis credit 3333"
   const creditMatch = acc.match(/^(\w+)\s+credit\s+(\d{4})$/i);
   if (creditMatch) {
     return {
@@ -56,7 +56,7 @@ function parseAccount(account: string): {
     };
   }
 
-  // "Kotak debit 1234", "PNB debit 1234"
+  // "HDFC debit 4444", "SBI debit 5555"
   const debitMatch = acc.match(/^(\w+)\s+debit\s+(\d{4})$/i);
   if (debitMatch) {
     return {
