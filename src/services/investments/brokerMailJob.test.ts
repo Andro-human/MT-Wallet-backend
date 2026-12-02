@@ -121,6 +121,13 @@ test("a trade an earlier export stored leaves a later email for the repeat trade
   assert.deepEqual(out.map((t) => t.match_key), [exportTrade(0).match_key, emailRow("b").match_key]);
 });
 
+test("a later report keeps a stored trade's key even at a new price, and a repeat trade stays new", () => {
+  const storedExport = { ...emailRow("a"), units: "2.46813579", source_key: "old|0", source_kind: "indmoney_trades" };
+  const fee = { ...exportTrade(0), txn_type: "fee", units: null, source_key: "x|0|commission", match_key: `${exportTrade(0).match_key}|commission` };
+  const out = adoptEmailMatchKeys([exportTrade(0), fee, exportTrade(1)], [storedExport]);
+  assert.deepEqual(out.map((t) => t.source_key), ["old|0", "old|0|commission", "x|1"]);
+});
+
 test("an email commission the export does not have is replaced by a zero fee", () => {
   const emailFee = { ...emailRow("a"), source_key: "indmoney-email|a|commission", txn_type: "fee", units: null, match_key: `${emailRow("a").match_key}|commission` };
   const out = adoptEmailMatchKeys([exportTrade(0)], [emailRow("a"), emailFee]);
