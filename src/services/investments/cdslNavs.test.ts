@@ -83,6 +83,22 @@ test("creates funds CDSL holds that AMFI files as funds, never ETFs", async () =
   assert.equal(r.created, 1);
 });
 
+test("an ETF row is marked checked without fetching its NAV", async () => {
+  const fetched: string[] = [];
+  const { d, saved } = deps([row("1", "INF000F01016", "2026-09-28", "early_payin")], {
+    knownCodes: async () => new Map(),
+    fetchNavAll: async () =>
+      ["Open Ended Schemes(Exchange Traded Funds (ETFs) - Gold ETF)", "100005;INF000F01016;-;Example Gold;Regular;Growth;80.1;29-Sep-2026"].join("\n"),
+    mfapi: async (code) => {
+      fetched.push(code);
+      return SERIES;
+    },
+  });
+  await fillCdslNavs(d);
+  assert.deepEqual(fetched, []);
+  assert.deepEqual(saved, [{ id: "1", nav: null, nav_date: null }]);
+});
+
 test("a failed fetch leaves the scheme's rows unchecked", async () => {
   const { d, saved } = deps([row("1", "INF000A01AA1", "2026-09-28")], {
     mfapi: async () => {

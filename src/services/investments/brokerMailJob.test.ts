@@ -198,7 +198,7 @@ function fakeDeps(over: Partial<BrokerMailDeps> = {}) {
 
 test("an emailed contract note is queued, verified and imported", async () => {
   const { deps, updates } = fakeDeps();
-  assert.deepEqual(await runBrokerMail(deps), { enqueued: 1, processed: 1 });
+  assert.deepEqual(await runBrokerMail(deps), { enqueued: 1, processed: 1, imported: 1 });
   const [, patch] = updates[0];
   assert.equal(patch.status, "imported");
   assert.equal(patch.import_id, "imp1");
