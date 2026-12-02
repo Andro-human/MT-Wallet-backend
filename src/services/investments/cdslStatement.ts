@@ -32,6 +32,13 @@ export interface CdslHolding {
   units: string;
 }
 
+/**
+ * What a movement is, read from its description, which is never stored. Only
+ * the first two are ever costed: anything else (a bonus, a transfer, a pledge,
+ * an IPO allotment) moves units without the owner paying or receiving money.
+ */
+export type MovementKind = "settlement_credit" | "redemption" | "other";
+
 export interface CdslMovement {
   account_ref: string;
   isin: string;
@@ -40,6 +47,7 @@ export interface CdslMovement {
   /** Credits positive, debits negative. */
   units: string;
   closing_units: string;
+  kind: MovementKind;
 }
 
 export interface CdslStatement {
@@ -79,6 +87,7 @@ export function accountRef(boId: string, secret: string): string {
 }
 
 interface Columns {
+  security: number;
   date: number;
   credit: number;
   debit: number;
@@ -86,11 +95,33 @@ interface Columns {
   duty: number;
 }
 
-type RawRow = { boId: string; isin: string; date: string; opening: bigint | null; credit: bigint; debit: bigint; closing: bigint };
+type RawRow = {
+  boId: string;
+  isin: string;
+  date: string;
+  opening: bigint | null;
+  credit: bigint;
+  debit: bigint;
+  closing: bigint;
+  page: number;
+  y: number;
+  text: string[];
+};
+
+/** Description lines sit above and below their row; a line belongs to the nearest row on its page within this distance. */
+const DESCRIPTION_REACH = 30;
+
+export function movementKind(units: bigint, text: string[]): MovementKind {
+  const joined = text.join(" ");
+  if (units > 0n && /\b(BSECH|NSCCL|ICCL)-CR\b/.test(joined) && /\bSETT\b/.test(joined)) return "settlement_credit";
+  if (units < 0n && (text.some((t) => /^CM:/.test(t)) || /\b(NSE|BSE)DR\b/.test(joined))) return "redemption";
+  return "other";
+}
 
 /** Rows of every "statement of transactions" section, by right edge against the header's columns. */
 function readMovements(items: PdfItem[]): RawRow[] | null {
   const rows: RawRow[] = [];
+  const loose: { page: number; y: number; text: string[] }[] = [];
   let boId: string | null = null;
   let inSection = false;
   let cols: Columns | null = null;
@@ -116,17 +147,33 @@ function readMovements(items: PdfItem[]): RawRow[] | null {
     const at = (label: string) => line.items.find((i) => i.str === label)?.x;
     const [date, op, credit, debit, closing, duty] = [at("Date"), at("Op. Bal"), at("Credit"), at("Debit"), at("Cl. Bal"), at("Duty")];
     if (date !== undefined && op !== undefined && credit !== undefined && debit !== undefined && closing !== undefined && duty !== undefined) {
-      cols = { date, credit, debit, closing, duty };
+      cols = { security: at("Security") ?? date - 185, date, credit, debit, closing, duty };
       continue;
     }
     if (!cols) continue;
+    const inDescription = (x: number, before: number) => x > cols!.security + 60 && x < before;
     const dateItem = line.items.find((i) => DATE_RE.test(i.str) && Math.abs(i.x - cols!.date) < 40);
-    if (!dateItem) continue;
+    if (!dateItem) {
+      const text = line.items.filter((i) => inDescription(i.x, cols!.date - 15)).map((i) => i.str);
+      if (text.length > 0) loose.push({ page: line.items[0].page, y: line.items[0].y, text });
+      continue;
+    }
     if (!boId) return null;
     const isinItem = line.items.find((i) => ISIN_RE.test(i.str) && i.x < dateItem.x);
     if (isinItem) isin = isinItem.str;
     if (!isin) return null;
-    const row: RawRow = { boId, isin, date: "", opening: null, credit: 0n, debit: 0n, closing: -1n };
+    const row: RawRow = {
+      boId,
+      isin,
+      date: "",
+      opening: null,
+      credit: 0n,
+      debit: 0n,
+      closing: -1n,
+      page: dateItem.page,
+      y: dateItem.y,
+      text: line.items.filter((i) => inDescription(i.x, dateItem.x - 2)).map((i) => i.str),
+    };
     const [, dd, mm, yyyy] = DATE_RE.exec(dateItem.str)!;
     row.date = `${yyyy}-${mm}-${dd}`;
     for (const item of line.items) {
@@ -141,6 +188,13 @@ function readMovements(items: PdfItem[]): RawRow[] | null {
     }
     if (row.closing < 0n) return null;
     rows.push(row);
+  }
+  for (const l of loose) {
+    let nearest: RawRow | null = null;
+    for (const r of rows) {
+      if (r.page === l.page && (!nearest || Math.abs(r.y - l.y) < Math.abs(nearest.y - l.y))) nearest = r;
+    }
+    if (nearest && Math.abs(nearest.y - l.y) <= DESCRIPTION_REACH) nearest.text.push(...l.text);
   }
   return rows;
 }
@@ -219,6 +273,7 @@ export function normalizeCdsl(
       txn_date: r.date,
       units: fromScaled(r.credit - r.debit),
       closing_units: fromScaled(r.closing),
+      kind: movementKind(r.credit - r.debit, r.text),
     });
   }
   for (const [key, closing] of running) {
