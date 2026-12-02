@@ -13,6 +13,7 @@ import { importStatementRow, runBrokerMail, type BrokerMailDeps, type QueuePatch
 import { parseCasPdf } from "./casParse.js";
 import { usdInrLookup } from "./fx.js";
 import { runStatementImport } from "./importService.js";
+import { backfillAfterImport } from "./priceBackfill.js";
 import {
   claimLease,
   commitCdslStatement,
@@ -287,6 +288,7 @@ async function pickup(apiKey: string): Promise<void> {
     if (result.enqueued + result.processed > 0) {
       console.log(`[broker-mail] queued ${result.enqueued}, processed ${result.processed}`);
     }
+    if (result.imported > 0) await backfillAfterImport(user.id).catch(() => console.error("[broker-mail] price backfill failed"));
   } catch (err) {
     const message = err instanceof Error ? err.message : "unknown error";
     await recordSourceResult(SOURCE, message);
@@ -321,5 +323,8 @@ export async function importStatementWithPassword(
     importStatement: (bytes, kind, given) => importStatement(userId, bytes, kind, given),
   }, password);
   await queueStore(userId).update(row.id, patch);
+  if (patch.status === "imported") {
+    backfillAfterImport(userId).catch(() => console.error("[broker-mail] price backfill failed"));
+  }
   return { status: patch.status, code: patch.code };
 }

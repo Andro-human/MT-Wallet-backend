@@ -403,7 +403,7 @@ export async function processRow(row: QueueRow, deps: BrokerMailDeps, names: Map
  * the queue is empty or the run's time is up. Transient failures go back to
  * pending; a row still failing a day after its first attempt is marked failed.
  */
-export async function runBrokerMail(deps: BrokerMailDeps): Promise<{ enqueued: number; processed: number }> {
+export async function runBrokerMail(deps: BrokerMailDeps): Promise<{ enqueued: number; processed: number; imported: number }> {
   const started = deps.now().getTime();
   const known = await deps.queue.knownIds();
   const fresh = (await deps.listLabelMessages()).filter((id) => !known.has(id));
@@ -415,6 +415,7 @@ export async function runBrokerMail(deps: BrokerMailDeps): Promise<{ enqueued: n
   await deps.queue.releaseWaiting(names);
 
   let processed = 0;
+  let imported = 0;
   while (deps.now().getTime() - started < RUN_BUDGET_MS) {
     const row = await deps.queue.claim();
     if (!row) break;
@@ -429,6 +430,7 @@ export async function runBrokerMail(deps: BrokerMailDeps): Promise<{ enqueued: n
     await deps.queue.update(row.id, patch);
     if (patch.payload?.identity_key) names = await deps.queue.resolvedNames();
     processed++;
+    if (patch.status === "imported") imported++;
   }
-  return { enqueued: rows.length, processed };
+  return { enqueued: rows.length, processed, imported };
 }
