@@ -24,8 +24,8 @@ function deps(over: Partial<YahooDeps> & { charts?: Record<string, unknown> } = 
   const asked: string[] = [];
   const d: YahooDeps = {
     listAssets: async () => [
-      { id: "us", isin: null, ticker: "AAAA", exchange: "US", currency: "USD" },
-      { id: "lon", isin: null, ticker: "BBBB", exchange: "LSE", currency: "USD" },
+      { id: "us", isin: null, ticker: "AAAA", exchange: "US", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
+      { id: "lon", isin: null, ticker: "BBBB", exchange: "LSE", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
     ],
     latestPrices: async () => new Map(),
     fetchChart: async (symbol) => {
@@ -40,6 +40,8 @@ function deps(over: Partial<YahooDeps> & { charts?: Record<string, unknown> } = 
     recordResult: async (_s, err) => {
       results.push(err);
     },
+    statuses: async () => [],
+    now: () => new Date("2026-12-01T15:00:00Z"),
     ...over,
   };
   return { d, saved, results, asked };
@@ -77,4 +79,12 @@ test("a holding Yahoo cannot quote still lets the others save, then reports the 
   await assert.rejects(refreshYahooQuotes(d), /1 holding/);
   assert.equal(saved.length, 1);
   assert.deepEqual(results, ["no quote for 1 of 2 holding(s)"]);
+});
+
+test("quotes fetched in the last ten minutes are not fetched again", async () => {
+  const { d, asked } = deps({
+    statuses: async () => [{ source: "yahoo", lastSuccess: new Date("2026-12-01T14:55:00Z"), lastError: null }],
+  });
+  assert.deepEqual(await refreshYahooQuotes(d), { priced: 0, skipped: 2, failed: 0 });
+  assert.deepEqual(asked, []);
 });

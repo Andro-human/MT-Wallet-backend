@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BENCHMARK_KEYS, firstJump, parseYahooAdjusted, refreshBenchmarks, type BenchmarkDeps, type BenchmarkRow } from "./benchmarks.js";
+import { adjustForSplits, BENCHMARK_KEYS, historyStartsLate, parseYahooAdjusted, refreshBenchmarks, type BenchmarkDeps, type BenchmarkRow } from "./benchmarks.js";
 
 test("Yahoo's adjusted closes are read, dated in New York, and refused in another currency", () => {
   const body = {
@@ -24,6 +24,7 @@ const deps = (over: Partial<BenchmarkDeps> = {}) => {
   const recorded: string[] = [];
   const d: BenchmarkDeps = {
     earliestTrade: async () => "2026-01-10",
+    earliestStored: async () => "2026-01-05",
     mfapi: async () => [
       { date: "2026-01-02", price: "99" },
       { date: "2026-01-05", price: "100" },
@@ -64,14 +65,14 @@ test("nothing is fetched without a trade", async () => {
   assert.equal(saved.length, 0);
 });
 
-test("a failing source or a split-sized jump fails only that benchmark", async () => {
+test("a failing source or a jump too large for the market fails only that benchmark", async () => {
   const { d, saved, recorded } = deps({
     mfapi: async (code) => {
       if (code === "147622") throw new Error("HTTP 502 from api.mfapi.in");
       if (code === "148408")
         return [
           { date: "2026-01-05", price: "40" },
-          { date: "2026-01-06", price: "400" },
+          { date: "2026-01-06", price: "73" },
         ];
       return [{ date: "2026-01-12", price: "101" }];
     },
@@ -101,7 +102,26 @@ test("no USD/INR is fetched when no dollar benchmark was stored", async () => {
   assert.ok(result.failed.sp500 && result.failed.nasdaq100);
 });
 
-test("a jump is found only beyond the split threshold", () => {
-  assert.equal(firstJump([{ date: "a", price: "100" }, { date: "b", price: "130" }]), null);
-  assert.equal(firstJump([{ date: "a", price: "2801" }, { date: "b", price: "102" }]), "b");
+test("a split rescales the points before it; any other large jump is refused", () => {
+  assert.deepEqual(adjustForSplits([{ date: "a", price: "100" }, { date: "b", price: "130" }]), {
+    points: [{ date: "a", price: "100" }, { date: "b", price: "130" }],
+  });
+  assert.deepEqual(
+    adjustForSplits([
+      { date: "a", price: "1000" },
+      { date: "b", price: "1010" },
+      { date: "c", price: "102" },
+      { date: "d", price: "104" },
+    ]),
+    { points: [{ date: "a", price: "100" }, { date: "b", price: "101" }, { date: "c", price: "102" }, { date: "d", price: "104" }] },
+  );
+  assert.deepEqual(adjustForSplits([{ date: "a", price: "2801" }, { date: "b", price: "102" }]), { jump: "b" });
+});
+
+test("a forced run inside the gap still goes ahead when an import moved the earliest trade before the stored history", async () => {
+  const { d } = deps();
+  assert.equal(await historyStartsLate(d), false);
+  assert.equal(await historyStartsLate({ ...d, earliestTrade: async () => "2025-06-01" }), true);
+  assert.equal(await historyStartsLate({ ...d, earliestStored: async () => null }), true);
+  assert.equal(await historyStartsLate({ ...d, earliestTrade: async () => null }), false);
 });

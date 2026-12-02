@@ -7,6 +7,7 @@ import {
   planPeerGroups,
   quantile,
   rankGroup,
+  runFundPeers,
   trailingCagr,
   unrankedRow,
 } from "./fundPeers.js";
@@ -143,4 +144,23 @@ test("a held fund in a known category with no peer group is stored unranked with
   assert.equal(r?.as_of, "2026-12-01");
   assert.ok(Math.abs((r?.cagr_1y ?? 0) - 0.2) < 1e-6);
   assert.equal(r?.cagr_3y, null);
+});
+
+test("a run that loses its lease stops before saving, so no group is ranked on part of its peers", async () => {
+  let checks = 0;
+  const saved: string[] = [];
+  const result = await runFundPeers(
+    {
+      heldCodes: async () => ["101"],
+      navAll: async () => FILE,
+      history: async () => series("2025-12-02", 100, "2026-12-02", 110),
+      save: async (rows) => void saved.push(rows[0].peer_key),
+      saveUnranked: async () => {},
+      log: () => {},
+      keepLease: async () => ++checks < 2,
+    },
+    true,
+  );
+  assert.equal(result.stopped, true);
+  assert.deepEqual(saved, []);
 });

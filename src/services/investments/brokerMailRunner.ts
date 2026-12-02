@@ -155,8 +155,8 @@ async function indmoneyRows(userId: string): Promise<StoredIndmoneyRow[]> {
 
 /**
  * Which app and process read the password, and its shape. Written to
- * price_source_status, which every signed-in user can read, so nothing derived
- * from the password beyond its length and shape may go in it.
+ * price_source_status, so nothing derived from the password beyond its length
+ * and shape may go in it.
  */
 export function passwordDiagnostic(password: string, processEnv: NodeJS.ProcessEnv, startedAt: Date): string {
   const shape = password === "" ? "empty" : /^[A-Z]{5}\d{4}[A-Z]$/.test(password) ? "pan-shaped" : "not-pan-shaped";
@@ -260,10 +260,11 @@ export type PickupStart =
 export async function startBrokerMailPickup(): Promise<PickupStart> {
   const apiKey = env.gmailTargetUserApiKey;
   if (!env.runScheduledJobs || !isGmailFullyAuthed() || !apiKey) return { status: "not_set_up" };
-  if (!(await claimLease("broker-email", LEASE_MS))) return { status: "busy" };
+  const lease = await claimLease("broker-email", LEASE_MS);
+  if (!lease) return { status: "busy" };
   const done = pickup(apiKey)
     .catch(() => console.error("[broker-mail] run failed"))
-    .finally(() => releaseLease("broker-email").catch(() => console.error("[broker-mail] lease release failed")));
+    .finally(() => releaseLease("broker-email", lease).catch(() => console.error("[broker-mail] lease release failed")));
   return { status: "started", done };
 }
 

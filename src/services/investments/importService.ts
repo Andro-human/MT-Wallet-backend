@@ -186,7 +186,7 @@ async function runCdslImport(
   input: { userId: string; commit: boolean; ownerPan?: string },
   deps: ImportDeps,
 ): Promise<ImportResult> {
-  if (!deps.accountSecret) return failure("unsupported", "CDSL statements cannot be read on this server.");
+  if (!deps.accountSecret) return failure("unsupported", "This server is missing its CDSL account key, so CDSL statements cannot be read.");
   let normalized: ReturnType<typeof normalizeCdsl>;
   try {
     normalized = normalizeCdsl(file.cdsl, file.items, deps.accountSecret, input.ownerPan);

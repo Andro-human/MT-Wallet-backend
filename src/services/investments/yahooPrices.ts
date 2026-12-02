@@ -1,3 +1,4 @@
+import { FORCED_GAP_MS, lastAttempt } from "./sourceTiming.js";
 import * as store from "./store.js";
 import { roundDecimal } from "./units.js";
 
@@ -65,6 +66,8 @@ export interface YahooDeps {
   fetchChart: (symbol: string) => Promise<unknown>;
   upsertPrices: typeof store.upsertPrices;
   recordResult: typeof store.recordSourceResult;
+  statuses: typeof store.getSourceStatuses;
+  now: () => Date;
 }
 
 const defaults: YahooDeps = {
@@ -73,12 +76,16 @@ const defaults: YahooDeps = {
   fetchChart: fetchYahooChart,
   upsertPrices: store.upsertPrices,
   recordResult: store.recordSourceResult,
+  statuses: store.getSourceStatuses,
+  now: () => new Date(),
 };
 
 /** Saves what it can, then throws if any holding had no quote, so the button can say so. */
 export async function refreshYahooQuotes(deps: YahooDeps = defaults): Promise<{ priced: number; skipped: number; failed: number }> {
   const assets = (await deps.listAssets("alphavantage")).filter((a) => a.ticker);
   if (assets.length === 0) return { priced: 0, skipped: 0, failed: 0 };
+  const [status] = (await deps.statuses(YAHOO_SOURCE)).filter((s) => s.source === YAHOO_SOURCE);
+  if (deps.now().getTime() - lastAttempt(status) < FORCED_GAP_MS) return { priced: 0, skipped: assets.length, failed: 0 };
   const latest = await deps.latestPrices(assets.map((a) => a.id));
 
   const rows: Parameters<typeof store.upsertPrices>[0] = [];

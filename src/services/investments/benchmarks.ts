@@ -1,6 +1,7 @@
 import { supabase } from "../supabase.js";
 import { fetchUsdInrRange } from "./fx.js";
 import { parseMfapi, type PricePoint } from "./priceBackfill.js";
+import { FORCED_GAP_MS, lastAttempt } from "./sourceTiming.js";
 import * as store from "./store.js";
 import { roundDecimal } from "./units.js";
 
@@ -59,13 +60,36 @@ export function parseYahooAdjusted(body: unknown, currency: string): PricePoint[
   return out;
 }
 
-/** The first date whose price moved more than MAX_DAILY_MOVE from the one before, or null. */
-export function firstJump(sorted: PricePoint[]): string | null {
-  for (let i = 1; i < sorted.length; i++) {
-    const ratio = Number(sorted[i].price) / Number(sorted[i - 1].price);
-    if (Math.abs(ratio - 1) > MAX_DAILY_MOVE) return sorted[i].date;
+const SPLIT_TOLERANCE = 0.02;
+const MAX_SPLIT = 20;
+
+/** The exact factor of a split whose day-on-day ratio this is (1/n for an n-for-1 split), or null. */
+export function splitFactor(ratio: number): number | null {
+  for (let n = 2; n <= MAX_SPLIT; n++) {
+    if (Math.abs(ratio * n - 1) <= SPLIT_TOLERANCE) return 1 / n;
+    if (Math.abs(ratio / n - 1) <= SPLIT_TOLERANCE) return n;
   }
   return null;
+}
+
+/**
+ * Points before each split-shaped jump rescaled by the split's exact factor,
+ * so the series is continuous; any other move over MAX_DAILY_MOVE returns its
+ * date instead.
+ */
+export function adjustForSplits(sorted: PricePoint[]): { points: PricePoint[] } | { jump: string } {
+  const points = [...sorted];
+  let factor = 1;
+  for (let i = points.length - 1; i > 0; i--) {
+    const ratio = Number(sorted[i].price) / Number(sorted[i - 1].price);
+    if (Math.abs(ratio - 1) > MAX_DAILY_MOVE) {
+      const split = splitFactor(ratio);
+      if (split === null) return { jump: sorted[i].date };
+      factor *= split;
+    }
+    if (factor !== 1) points[i - 1] = { date: sorted[i - 1].date, price: roundDecimal(String(Number(sorted[i - 1].price) * factor), 6)! };
+  }
+  return { points };
 }
 
 export interface BenchmarkRow {
@@ -78,6 +102,8 @@ export interface BenchmarkRow {
 export interface BenchmarkDeps {
   /** yyyy-MM-dd of the earliest trade in any of these asset classes, or null. */
   earliestTrade: (classes: readonly string[]) => Promise<string | null>;
+  /** The first stored benchmark date, or null when none is stored. */
+  earliestStored: () => Promise<string | null>;
   mfapi: (code: string) => Promise<PricePoint[]>;
   yahoo: (ticker: string, from: string) => Promise<PricePoint[]>;
   usdInr: (from: string, to: string) => Promise<Map<string, string>>;
@@ -104,10 +130,11 @@ export async function refreshBenchmarks(deps: BenchmarkDeps, today = new Date().
     const spec: { currency: string; source: Source } = BENCHMARKS[key];
     try {
       const series = spec.source.kind === "mfapi" ? await deps.mfapi(spec.source.code) : await deps.yahoo(spec.source.ticker, from);
-      const kept = series.filter((p) => p.date >= from).sort((a, b) => a.date.localeCompare(b.date));
-      if (kept.length === 0) throw new Error("no prices returned");
-      const jump = firstJump(kept);
-      if (jump) throw new Error(`price jumps more than ${MAX_DAILY_MOVE * 100}% on ${jump}`);
+      const sorted = series.filter((p) => p.date >= from).sort((a, b) => a.date.localeCompare(b.date));
+      if (sorted.length === 0) throw new Error("no prices returned");
+      const adjusted = adjustForSplits(sorted);
+      if ("jump" in adjusted) throw new Error(`price jumps more than ${MAX_DAILY_MOVE * 100}% on ${adjusted.jump}`);
+      const kept = adjusted.points;
       await deps.save(kept.map((p) => ({ benchmark: key, price_date: p.date, price: p.price, currency: spec.currency })));
       result.stored[key] = kept.length;
       await deps.record(key, null);
@@ -148,6 +175,11 @@ export const liveBenchmarkDeps: BenchmarkDeps = {
     if (error) throw new Error(`earliest trade lookup failed: ${error.message}`);
     return (data?.[0]?.txn_date as string | undefined) ?? null;
   },
+  earliestStored: async () => {
+    const { data, error } = await supabase.from("benchmark_prices").select("price_date").order("price_date", { ascending: true }).limit(1);
+    if (error) throw new Error(`benchmark date lookup failed: ${error.message}`);
+    return (data?.[0]?.price_date as string | undefined) ?? null;
+  },
   mfapi: async (code) => {
     const body = await getJson(`https://api.mfapi.in/mf/${encodeURIComponent(code)}`);
     await sleep(300);
@@ -183,6 +215,11 @@ export const liveBenchmarkDeps: BenchmarkDeps = {
   record: (key, error) => store.recordSourceResult(`${SOURCE}:${key}`, error),
 };
 
+export async function historyStartsLate(deps: BenchmarkDeps): Promise<boolean> {
+  const [earliest, stored] = await Promise.all([deps.earliestTrade(COMPARED_CLASSES), deps.earliestStored()]);
+  return earliest !== null && (stored === null || earliest < stored);
+}
+
 const summary = (r: BenchmarkResult) =>
   [
     ...Object.entries(r.stored).map(([k, n]) => `${k} ${n}`),
@@ -190,12 +227,19 @@ const summary = (r: BenchmarkResult) =>
     r.fxError ? `USD/INR failed (${r.fxError})` : `USD/INR ${r.fx}`,
   ].join(", ");
 
-/** Runs when the last run is 12 hours old, or when forced. The overall row fails only when every benchmark did. */
+/**
+ * Runs when the last run is 12 hours old, or when forced: a forced run skips
+ * one tried in the last few minutes unless an import has since moved the
+ * earliest trade before the stored history. The overall row fails only when
+ * every benchmark did.
+ */
 export async function runScheduledBenchmarks(force = false, deps: BenchmarkDeps = liveBenchmarkDeps): Promise<void> {
   const [status] = (await store.getSourceStatuses(SOURCE)).filter((s) => s.source === SOURCE);
-  const last = Math.max(status?.lastSuccess?.getTime() ?? 0, status?.lastError?.getTime() ?? 0);
-  if (!force && Date.now() - last < REFRESH_MS) return;
-  if (!(await store.claimLease(SOURCE, 10 * 60 * 1000))) return;
+  const sinceLast = Date.now() - lastAttempt(status);
+  if (!force && sinceLast < REFRESH_MS) return;
+  if (force && sinceLast < FORCED_GAP_MS && !(await historyStartsLate(deps))) return;
+  const lease = await store.claimLease(SOURCE, 10 * 60 * 1000);
+  if (!lease) return;
   try {
     const result = await refreshBenchmarks(deps);
     console.log(`[investments] benchmarks: ${summary(result)}`);
@@ -206,7 +250,7 @@ export async function runScheduledBenchmarks(force = false, deps: BenchmarkDeps 
     await store.recordSourceResult(SOURCE, (err as Error).message);
     throw err;
   } finally {
-    await store.releaseLease(SOURCE).catch(() => {});
+    await store.releaseLease(SOURCE, lease).catch(() => {});
   }
 }
 

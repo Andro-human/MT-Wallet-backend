@@ -42,8 +42,8 @@ function deps(over: Partial<CryptoDeps> = {}) {
   const calls = { fetch: 0, upserts: [] as unknown[], results: [] as (string | null)[] };
   const d: CryptoDeps = {
     listAssets: async () => [
-      { id: "a1", isin: null, ticker: "BTC", exchange: "COINDCX" },
-      { id: "a2", isin: null, ticker: "NOPE", exchange: "COINDCX" },
+      { id: "a1", isin: null, ticker: "BTC", exchange: "COINDCX", currency: "INR", created_at: "2026-11-01T00:00:00Z" },
+      { id: "a2", isin: null, ticker: "NOPE", exchange: "COINDCX", currency: "INR", created_at: "2026-11-01T00:00:00Z" },
     ],
     assetIdsWithAnyPrice: async () => new Set(["a1", "a2"]),
     statuses: async () => [{ source: "coindcx", lastSuccess: new Date("2026-12-01T05:00:00Z"), lastError: null }] as never,
@@ -80,4 +80,10 @@ test("a failed fetch is recorded against the source", async () => {
   const { d, calls } = deps({ fetchTicker: async () => { throw new Error("HTTP 503"); } });
   await assert.rejects(refreshCryptoPrices(d, true));
   assert.deepEqual(calls.results, ["HTTP 503"]);
+});
+
+test("a forced refresh skips CoinDCX when it was tried in the last ten minutes", async () => {
+  const { d, calls } = deps({ statuses: async () => [{ source: "coindcx", lastSuccess: new Date(NOW.getTime() - 5 * 60_000), lastError: null }] as never });
+  assert.equal((await refreshCryptoPrices(d, true)).fetched, false);
+  assert.equal(calls.fetch, 0);
 });

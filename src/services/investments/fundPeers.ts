@@ -1,5 +1,6 @@
 import { supabase } from "../supabase.js";
 import { parseMfapi, type PricePoint } from "./priceBackfill.js";
+import { FORCED_GAP_MS, lastAttempt } from "./sourceTiming.js";
 import * as store from "./store.js";
 
 /**
@@ -462,15 +463,22 @@ export interface FundPeerDeps {
   save: (rows: SchemeReturnRow[], stats: PeerGroupRow[]) => Promise<void>;
   saveUnranked: (row: SchemeReturnRow) => Promise<void>;
   log: (line: string) => void;
+  /** Extends the run's lease; false when another run holds it now, and this run must stop. */
+  keepLease?: () => Promise<boolean>;
 }
 
-export async function runFundPeers(deps: FundPeerDeps, write: boolean): Promise<{ groups: number; schemes: number; failed: number }> {
+export async function runFundPeers(
+  deps: FundPeerDeps,
+  write: boolean,
+): Promise<{ groups: number; schemes: number; failed: number; stopped: boolean }> {
   const { schemes, fileDate } = parseNavAllSchemes(await deps.navAll());
   const plan = planPeerGroups(schemes, fileDate, await deps.heldCodes());
   for (const u of plan.unmatched) deps.log(`held ${u.code}: ${u.reason}`);
   let fetched = 0;
   let failed = 0;
+  const stillHeld = async () => (deps.keepLease ? deps.keepLease() : true);
   for (const { group, members, extras } of plan.groups) {
+    if (!(await stillHeld())) return { groups: plan.groups.length, schemes: fetched, failed, stopped: true };
     const withHistory: { scheme: NavAllScheme; history: PricePoint[] }[] = [];
     for (const scheme of members) {
       try {
@@ -496,9 +504,13 @@ export async function runFundPeers(deps: FundPeerDeps, write: boolean): Promise<
         s3?.median != null ? `${(s3.median * 100).toFixed(2)}%` : "n/a"
       } over ${s3?.peer_count ?? 0}`,
     );
-    if (write && rows.length > 0) await deps.save(rows, stats);
+    if (write && rows.length > 0) {
+      if (!(await stillHeld())) return { groups: plan.groups.length, schemes: fetched, failed, stopped: true };
+      await deps.save(rows, stats);
+    }
   }
   for (const { scheme, category } of plan.unranked) {
+    if (!(await stillHeld())) return { groups: plan.groups.length, schemes: fetched, failed, stopped: true };
     try {
       const row = unrankedRow(scheme, category, await deps.history(scheme.code));
       fetched += 1;
@@ -508,14 +520,15 @@ export async function runFundPeers(deps: FundPeerDeps, write: boolean): Promise<
       failed += 1;
     }
   }
-  return { groups: plan.groups.length, schemes: fetched, failed };
+  return { groups: plan.groups.length, schemes: fetched, failed, stopped: false };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function fetchHistory(code: string): Promise<PricePoint[]> {
-  const response = await fetch(`https://api.mfapi.in/mf/${encodeURIComponent(code)}`, { signal: AbortSignal.timeout(20_000) });
-  await sleep(300);
+  const response = await fetch(`https://api.mfapi.in/mf/${encodeURIComponent(code)}`, { signal: AbortSignal.timeout(20_000) }).finally(() =>
+    sleep(300),
+  );
   if (!response.ok) throw new Error(`mfapi returned HTTP ${response.status}`);
   return parseMfapi(await response.json());
 }
@@ -543,9 +556,20 @@ async function saveUnranked(row: SchemeReturnRow): Promise<void> {
 
 export const liveFundPeerDeps = (log: (line: string) => void): FundPeerDeps => ({
   heldCodes: async () => {
-    const { data, error } = await supabase.from("assets").select("amfi_code").eq("asset_class", "mutual_fund").not("amfi_code", "is", null);
-    if (error) throw new Error(`held fund lookup failed: ${error.message}`);
-    return (data ?? []).map((r: { amfi_code: string }) => r.amfi_code);
+    const codes: string[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase
+        .from("assets")
+        .select("amfi_code")
+        .eq("asset_class", "mutual_fund")
+        .not("amfi_code", "is", null)
+        .order("id")
+        .range(from, from + 999);
+      if (error) throw new Error(`held fund lookup failed: ${error.message}`);
+      codes.push(...(data ?? []).map((r: { amfi_code: string }) => r.amfi_code));
+      if (!data || data.length < 1000) break;
+    }
+    return codes;
   },
   navAll: async () => {
     const response = await fetch(NAVALL_URL, { signal: AbortSignal.timeout(60_000) });
@@ -564,23 +588,29 @@ const RETRY_MS = 6 * 60 * 60 * 1000;
 /** Longer than a full run: about 280 schemes at 0.3 s pacing plus 1 to 3 s per fetch. */
 const LEASE_MS = 30 * 60 * 1000;
 
-/** Runs when the last success is a week old (and nothing was tried in 6 hours), or when forced. */
+/** Runs when the last success is a week old (and nothing was tried in 6 hours), or when forced and not tried in the last few minutes. */
 export async function runScheduledFundPeers(force = false): Promise<void> {
   const now = Date.now();
   const [status] = (await store.getSourceStatuses(SOURCE)).filter((s) => s.source === SOURCE);
   const lastSuccess = status?.lastSuccess?.getTime() ?? 0;
-  const lastTry = Math.max(lastSuccess, status?.lastError?.getTime() ?? 0);
-  if (!force && (now - lastSuccess < WEEK_MS || now - lastTry < RETRY_MS)) return;
-  if (!(await store.claimLease(SOURCE, LEASE_MS))) return;
+  const lastTry = lastAttempt(status);
+  if (force ? now - lastTry < FORCED_GAP_MS : now - lastSuccess < WEEK_MS || now - lastTry < RETRY_MS) return;
+  let lease = await store.claimLease(SOURCE, LEASE_MS);
+  if (!lease) return;
+  const keepLease = async () => {
+    lease = lease && (await store.renewLease(SOURCE, lease));
+    return lease !== null;
+  };
   try {
-    const result = await runFundPeers(liveFundPeerDeps(() => {}), true);
-    console.log(`[investments] fund peers: ${result.groups} groups, ${result.schemes} schemes, ${result.failed} failed`);
+    const result = await runFundPeers({ ...liveFundPeerDeps(() => {}), keepLease }, true);
+    console.log(`[investments] fund peers: ${result.groups} groups, ${result.schemes} schemes, ${result.failed} failed${result.stopped ? ", stopped: lease lost" : ""}`);
+    if (result.stopped) return;
     await store.recordSourceResult(SOURCE, result.groups > 0 && result.failed > result.schemes / 2 ? "most mfapi fetches failed" : null);
   } catch (err) {
     await store.recordSourceResult(SOURCE, (err as Error).message);
     throw err;
   } finally {
-    await store.releaseLease(SOURCE).catch(() => {});
+    if (lease) await store.releaseLease(SOURCE, lease).catch(() => {});
   }
 }
 

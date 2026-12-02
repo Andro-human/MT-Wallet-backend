@@ -1,3 +1,4 @@
+import { shouldFetch } from "./sourceTiming.js";
 import * as store from "./store.js";
 
 const AMFI_SOURCE = "amfi";
@@ -59,7 +60,7 @@ export function parseNavAll(text: string): Map<string, AmfiNav> {
 export interface NavRefreshDeps {
   listFunds: typeof store.listMutualFundAssets;
   assetIdsWithAnyPrice: typeof store.assetIdsWithAnyPrice;
-  lastSuccess: typeof store.getSourceLastSuccess;
+  statuses: typeof store.getSourceStatuses;
   fetchNavAll: () => Promise<string>;
   upsertPrices: typeof store.upsertPrices;
   setFundIdentity: typeof store.setFundIdentity;
@@ -68,7 +69,7 @@ export interface NavRefreshDeps {
 }
 
 async function fetchNavAll(): Promise<string> {
-  const response = await fetch(AMFI_NAV_URL, { headers: { "User-Agent": "Mozilla/5.0" } });
+  const response = await fetch(AMFI_NAV_URL, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(60_000) });
   if (!response.ok) throw new Error(`AMFI NAV file returned HTTP ${response.status}`);
   return response.text();
 }
@@ -76,7 +77,7 @@ async function fetchNavAll(): Promise<string> {
 const defaultDeps: NavRefreshDeps = {
   listFunds: store.listMutualFundAssets,
   assetIdsWithAnyPrice: store.assetIdsWithAnyPrice,
-  lastSuccess: store.getSourceLastSuccess,
+  statuses: store.getSourceStatuses,
   fetchNavAll,
   upsertPrices: store.upsertPrices,
   setFundIdentity: store.setFundIdentity,
@@ -89,27 +90,28 @@ const defaultDeps: NavRefreshDeps = {
  * with spaces dropped ("Nifty50Index"); imports never overwrite it.
  *
  * Whether to fetch is decided from stored state, not process memory: a restart
- * cannot trigger a second fetch, and downtime is caught up on the next call. A
- * fund with no price at all (just imported) forces a fetch regardless of age.
+ * cannot trigger a second fetch, and downtime is caught up on the next call.
  */
 export async function refreshMutualFundNavs(
   deps: NavRefreshDeps = defaultDeps,
   force = false,
 ): Promise<{ fetched: boolean; priced: number; missing: number }> {
+  const startedAt = deps.now();
   const funds = await deps.listFunds();
   if (funds.length === 0) return { fetched: false, priced: 0, missing: 0 };
 
   const priced = await deps.assetIdsWithAnyPrice(funds.map((fund) => fund.id));
-  const lastSuccess = await deps.lastSuccess(AMFI_SOURCE);
-  const fresh = lastSuccess !== null && deps.now().getTime() - lastSuccess.getTime() < REFRESH_INTERVAL_MS;
-  if (!force && fresh && funds.every((fund) => priced.has(fund.id))) return { fetched: false, priced: 0, missing: 0 };
+  const [status] = (await deps.statuses(AMFI_SOURCE)).filter((s) => s.source === AMFI_SOURCE);
+  if (!shouldFetch({ status, now: startedAt, intervalMs: REFRESH_INTERVAL_MS, force, assets: funds, priced })) {
+    return { fetched: false, priced: 0, missing: 0 };
+  }
 
   let navs: Map<string, AmfiNav>;
   try {
     navs = parseNavAll(await deps.fetchNavAll());
     if (navs.size === 0) throw new Error("AMFI NAV file had no readable rows");
   } catch (err) {
-    await deps.recordResult(AMFI_SOURCE, (err as Error).message);
+    await deps.recordResult(AMFI_SOURCE, (err as Error).message, startedAt);
     throw err;
   }
 
@@ -127,6 +129,6 @@ export async function refreshMutualFundNavs(
     }
   }
   await deps.upsertPrices(rows);
-  await deps.recordResult(AMFI_SOURCE, null);
+  await deps.recordResult(AMFI_SOURCE, null, startedAt);
   return { fetched: true, priced: rows.length, missing };
 }
