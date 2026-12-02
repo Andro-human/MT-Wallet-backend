@@ -309,9 +309,22 @@ test("a CDSL statement previews its holdings and commits only through its own st
     assert.equal(preview.body.notes[0].code, "cross_check");
   }
   const committed = await runStatementImport({ ...input(true), expect: "cdsl_cas", ownerPan: OWNER_PAN }, deps);
-  assert.deepEqual(committed.body, { success: true, import_id: "cdsl-1", added: 0, skipped: 0, upgraded: 0 });
+  assert.deepEqual(committed.body, { success: true, import_id: "cdsl-1", added: 1, skipped: 0, upgraded: 0 });
   assert.equal(stored.length, 1);
   assert.equal(commits.length, 0);
   const wrong = await runStatementImport({ ...input(true), expect: "cas_detailed" }, deps);
   assert.equal(wrong.status === 400 && wrong.body.code, "unexpected_kind");
+});
+
+test("a CDSL statement the normalizer cannot handle is refused, not a server error", async () => {
+  const cdsl = { file_type: "CDSL", statement_period: { from: "01-Oct-2026", to: "31-Oct-2026" }, accounts: [null] };
+  const { deps } = fakeDeps({ parse: async () => cdsl as never, readPdf: async () => [], accountSecret: "secret" });
+  const result = await runStatementImport(input(false), deps);
+  assert.equal(result.status === 400 && result.body.code, "unreadable");
+});
+
+test("a contract note expected from Groww's sender refuses any other statement", async () => {
+  const { deps } = fakeDeps({});
+  const result = await runStatementImport({ ...input(true), expect: "groww_contract_note" }, deps);
+  assert.equal(result.status === 400 && result.body.code, "unexpected_kind");
 });

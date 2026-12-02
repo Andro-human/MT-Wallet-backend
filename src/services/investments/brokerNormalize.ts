@@ -438,16 +438,47 @@ const microUnits = (v: string) => {
 };
 
 /**
+ * A trade an earlier report stored keeps that row's key, so a later report printing a
+ * different price for it updates nothing instead of adding a copy. Pairing is one to one
+ * on asset, side, day and units, so a second identical trade on a day stays a new row.
+ */
+function keepStoredExportKeys(transactions: NormalizedTransaction[], stored: StoredForAdoption[]): NormalizedTransaction[] {
+  const keys = new Set(stored.map((r) => r.source_key));
+  const free = stored
+    .filter((r) => r.source_kind === "indmoney_trades" && (r.txn_type === "buy" || r.txn_type === "sell") && r.units)
+    .filter((r) => !transactions.some((t) => t.source_key === r.source_key))
+    .sort((a, b) => a.source_key.localeCompare(b.source_key));
+  const renamed = new Map<string, string>();
+  const out = transactions.map((t) => {
+    if ((t.txn_type !== "buy" && t.txn_type !== "sell") || !t.units || keys.has(t.source_key)) return t;
+    const at = free.findIndex(
+      (r) => r.identity_key === t.identity_key && r.txn_type === t.txn_type && r.txn_date === t.txn_date && microUnits(r.units!) === microUnits(t.units!),
+    );
+    if (at < 0) return t;
+    const [hit] = free.splice(at, 1);
+    renamed.set(t.source_key, hit.source_key);
+    return { ...t, source_key: hit.source_key };
+  });
+  return out.map((t) => {
+    if (t.txn_type !== "fee" || !t.source_key.endsWith(COMMISSION)) return t;
+    const trade = renamed.get(t.source_key.slice(0, -COMMISSION.length));
+    return trade ? { ...t, source_key: `${trade}${COMMISSION}` } : t;
+  });
+}
+
+/**
  * Emailed INDmoney trades carry a match_key unique to their email, so before
  * the trades report is committed each of its trades is paired with at most
  * one stored email row (same asset and side, a day either side, shares
  * within 1e-6, nearest first) and takes that row's key. The commit then
  * replaces the email row instead of adding a second copy. Pairing is one to
- * one, so two identical buys on a day stay two trades. Where the email
+ * one, so two identical buys on a day stay two trades, and a trade an earlier
+ * export already stored is not paired again. Where the email
  * inferred a commission and the report has none, a zero fee row is added so
  * the email's commission is replaced too.
  */
-export function adoptEmailMatchKeys(transactions: NormalizedTransaction[], stored: StoredForAdoption[]): NormalizedTransaction[] {
+export function adoptEmailMatchKeys(incoming: NormalizedTransaction[], stored: StoredForAdoption[]): NormalizedTransaction[] {
+  const transactions = keepStoredExportKeys(incoming, stored);
   const emails = stored.filter((r) => r.source_kind === "indmoney_email" && r.match_key && (r.txn_type === "buy" || r.txn_type === "sell"));
   const emailFees = new Set(stored.filter((r) => r.source_kind === "indmoney_email" && r.txn_type === "fee" && r.match_key).map((r) => r.match_key!));
   const days = (a: string, b: string) => Math.abs(Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / DAY_MS;
@@ -457,9 +488,11 @@ export function adoptEmailMatchKeys(transactions: NormalizedTransaction[], store
   };
   const used = new Set<string>();
   const rekeyed = new Map<string, string>();
+  const alreadyStored = new Set(stored.map((r) => r.source_key));
 
   const out = transactions.map((t) => {
     if ((t.txn_type !== "buy" && t.txn_type !== "sell") || !t.units || !t.match_key) return t;
+    if (alreadyStored.has(t.source_key)) return t;
     const hit = emails
       .filter((e) => !used.has(e.source_key) && e.identity_key === t.identity_key && e.txn_type === t.txn_type && e.units
         && days(e.txn_date, t.txn_date) <= 1 && gap(e.units, t.units!) <= 1n)

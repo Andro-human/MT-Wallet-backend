@@ -39,7 +39,7 @@ const deps: ImportDeps = {
   fetchExisting: fetchExistingLedger,
   commit: commitStatementImport,
   commitCdsl: commitCdslStatement,
-  accountSecret: env.supabaseServiceRoleKey,
+  accountSecret: env.cdslAccountSecret,
   fx: usdInrLookup(),
 };
 
