@@ -10,6 +10,8 @@ import { refreshAlphaPrices, refreshNsePrices } from "../services/investments/st
 import { refreshCryptoPrices } from "../services/investments/cryptoPrices.js";
 import { refreshAllPricesNow } from "../services/investments/priceRefresh.js";
 import { backfillAfterImport } from "../services/investments/priceBackfill.js";
+import { runFundPeersIfMissing } from "../services/investments/fundPeers.js";
+import { runScheduledBenchmarks } from "../services/investments/benchmarks.js";
 import {
   brokerMailOwnerId,
   runBrokerMailPickup,
@@ -72,6 +74,8 @@ function importHandler(commit: boolean) {
         refreshAlphaPrices().catch(report("Alpha Vantage refresh"));
         refreshCryptoPrices(undefined, true).catch(report("CoinDCX price refresh"));
         backfillAfterImport(user.id).catch(report("price backfill"));
+        runFundPeersIfMissing().catch(report("fund peers"));
+        runScheduledBenchmarks(true).catch(report("benchmark refresh"));
       }
     } catch {
       console.error(`[investments] import ${commit ? "commit" : "preview"} failed`);
