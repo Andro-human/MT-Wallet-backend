@@ -4,6 +4,14 @@ export type Cell = string | number | null;
 
 const MAX_ENTRY_BYTES = 8 * 1024 * 1024;
 const MAX_ENTRIES = 200;
+/** Entries may share one compressed block, so the per-entry cap alone does not bound memory. */
+const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+/** Excel's own sheet limits. */
+const MAX_ROW = 1_048_576;
+const MAX_COLUMN = 16_384;
+/** Rows and cell slots created across the workbook, padding included. */
+const MAX_CELLS = 2_000_000;
+const MAX_SHEETS = 50;
 
 export class UnreadableWorkbookError extends Error {
   constructor() {
@@ -31,6 +39,7 @@ export function unzip(bytes: Uint8Array): Map<string, Buffer> {
   if (count > MAX_ENTRIES || offset >= buf.length) throw new UnreadableWorkbookError();
 
   const entries = new Map<string, Buffer>();
+  let remaining = MAX_TOTAL_BYTES;
   for (let n = 0; n < count; n++) {
     if (offset + 46 > buf.length || buf.readUInt32LE(offset) !== 0x02014b50) throw new UnreadableWorkbookError();
     const flags = buf.readUInt16LE(offset + 8);
@@ -50,9 +59,19 @@ export function unzip(bytes: Uint8Array): Map<string, Buffer> {
     const data = buf.subarray(dataStart, dataStart + compressedSize);
     if (data.length !== compressedSize) throw new UnreadableWorkbookError();
 
-    if (method === 0) entries.set(name, data);
-    else if (method === 8) entries.set(name, inflateRawSync(data, { maxOutputLength: MAX_ENTRY_BYTES }));
-    else throw new UnreadableWorkbookError();
+    let content: Buffer;
+    if (method === 0) content = data;
+    else if (method === 8) {
+      if (remaining <= 0) throw new UnreadableWorkbookError();
+      try {
+        content = inflateRawSync(data, { maxOutputLength: Math.min(MAX_ENTRY_BYTES, remaining) });
+      } catch {
+        throw new UnreadableWorkbookError();
+      }
+    } else throw new UnreadableWorkbookError();
+    remaining -= content.length;
+    if (remaining < 0) throw new UnreadableWorkbookError();
+    entries.set(name, content);
   }
   return entries;
 }
@@ -81,11 +100,16 @@ function columnIndex(ref: string): number {
   return index - 1;
 }
 
-function parseSheet(sheet: string, shared: string[]): Cell[][] {
+function parseSheet(sheet: string, shared: string[], budget: { cells: number }): Cell[][] {
+  const spend = (n: number) => {
+    budget.cells -= n;
+    if (budget.cells < 0) throw new UnreadableWorkbookError();
+  };
   const rows: Cell[][] = [];
   for (const rowMatch of sheet.matchAll(/<row\b([^>]*?)\/>|<row\b([^>]*)>([\s\S]*?)<\/row>/g)) {
     const attrs = rowMatch[1] ?? rowMatch[2] ?? "";
     const rowNumber = Number(/\br="(\d+)"/.exec(attrs)?.[1] ?? rows.length + 1);
+    if (rowNumber > MAX_ROW) throw new UnreadableWorkbookError();
     const cells: Cell[] = [];
     for (const cellMatch of (rowMatch[3] ?? "").matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const cellAttrs = cellMatch[1];
@@ -99,8 +123,11 @@ function parseSheet(sheet: string, shared: string[]): Cell[][] {
       else if (type === "str" || type === "e" || type === "d") value = raw === undefined ? null : unescapeXml(raw);
       else if (type === "b") value = raw === undefined ? null : Number(raw);
       else if (raw !== undefined && raw !== "") value = Number.isFinite(Number(raw)) ? raw.trim() : unescapeXml(raw);
-      cells[ref ? columnIndex(ref) : cells.length] = value;
+      const column = ref ? columnIndex(ref) : cells.length;
+      if (column >= MAX_COLUMN) throw new UnreadableWorkbookError();
+      cells[column] = value;
     }
+    spend(Math.max(0, rowNumber - 1 - rows.length) + 1 + cells.length);
     while (rows.length < rowNumber - 1) rows.push([]);
     rows.push(Array.from(cells, (c) => (c === undefined ? null : c)));
   }
@@ -136,14 +163,19 @@ export function readWorkbook(bytes: Uint8Array): Workbook {
     .map((m) => textOf(m[1]));
 
   const sheets: Workbook["sheets"] = [];
+  const budget = { cells: MAX_CELLS };
+  const parts = new Set<string>();
   for (const m of workbook.matchAll(/<sheet\b([^>]*?)\/?>/g)) {
+    if (sheets.length >= MAX_SHEETS) throw new UnreadableWorkbookError();
     const name = unescapeXml(/\bname="([^"]*)"/.exec(m[1])?.[1] ?? "");
     const target = targets.get(/\br:id="([^"]+)"/.exec(m[1])?.[1] ?? "");
     if (!target) throw new UnreadableWorkbookError();
     const path = target.startsWith("/") ? target.slice(1) : `xl/${target.replace(/^\.\//, "")}`;
+    if (parts.has(path)) throw new UnreadableWorkbookError();
+    parts.add(path);
     const sheet = entries.get(path)?.toString("utf8");
     if (!sheet) throw new UnreadableWorkbookError();
-    sheets.push({ name, rows: parseSheet(sheet, shared) });
+    sheets.push({ name, rows: parseSheet(sheet, shared, budget) });
   }
   if (sheets.length === 0) throw new UnreadableWorkbookError();
   return { sheets, date1904: /<workbookPr\b[^>]*\bdate1904="(1|true)"/.test(workbook) };

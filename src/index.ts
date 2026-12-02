@@ -49,6 +49,7 @@ async function main() {
     fundPeers,
     benchmarks,
     cdslNavs,
+    { errorHandler },
   ] = await Promise.all([
     import("express"),
     import("cors"),
@@ -72,6 +73,7 @@ async function main() {
     import("./services/investments/fundPeers.js"),
     import("./services/investments/benchmarks.js"),
     import("./services/investments/cdslNavs.js"),
+    import("./middleware/errorHandler.js"),
   ]);
 
   console.log("[startup] All modules loaded successfully.");
@@ -118,14 +120,7 @@ async function main() {
     res.status(404).json({ error: "Not found" });
   });
 
-  // Error handler
-  app.use(((err: Error, _req: import("express").Request, res: import("express").Response, _next: import("express").NextFunction) => {
-    console.error("Unhandled error:", err);
-    res.status(500).json({
-      error: "Internal server error",
-      message: env.isDev ? err.message : undefined,
-    });
-  }) as import("express").ErrorRequestHandler);
+  app.use(errorHandler(env.isDev));
 
  
   const server = app.listen(env.port, () => {
