@@ -190,3 +190,11 @@ test("a trade on a day with no published rate uses the latest earlier one and re
   assert.deepEqual(pickRates(published, ["2026-05-01"]).get("2026-05-01"), { rate: "94.92", rate_date: "2026-04-30" });
   assert.equal(pickRates(published, ["2026-04-01"]).has("2026-04-01"), false);
 });
+
+test("a Groww order with a quantity no statement can hold is refused at once, not thrown", () => {
+  const started = performance.now();
+  const r = normalizeGrowwOrders(growwFile(order({ qty: "1e300000000" })));
+  assert.ok(performance.now() - started < 500);
+  assert.equal(r.import, null);
+  assert.deepEqual(r.refusals.map((x) => x.code), ["unsupported_row"]);
+});

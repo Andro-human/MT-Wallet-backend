@@ -109,6 +109,11 @@ test("rows that do not add up are refused", () => {
   );
 });
 
+test("a price and quantity whose product no statement can hold are refused as a row, not the file", () => {
+  const big = { trade: "1", at: "2025-06-10T10:00:00", price: "1000000000", qty: "10000000", gross: "5000", net: "5025", fee: "25" };
+  assert.equal(refusalOf([spotRow(big)]).code, "checks_failed");
+});
+
 test("gross within CoinDCX's rounding of the average price, and net within a paisa, are accepted", () => {
   ok(coinDcxWorkbook({ spot: [spotRow({ trade: "1", at: "2025-06-10T10:00:00", price: "5000123.45", qty: "0.00123456", gross: "6172.83", fee: "30.864", net: "6203.70" })] }));
 });

@@ -2,6 +2,7 @@ import { supabase } from "../supabase.js";
 import type { CdslStatement } from "./cdslStatement.js";
 import type { NormalizedImport } from "./casNormalize.js";
 import type { ExistingLedgerRow } from "./importPlan.js";
+import { toScaled, withinTolerance } from "./units.js";
 
 const PAGE = 1000;
 
@@ -107,6 +108,72 @@ async function latestPriceRows(assetIds: string[]): Promise<{ asset_id: string; 
     rows.push(...((data ?? []) as { asset_id: string; price_date: string; source: string }[]));
   }
   return rows;
+}
+
+type UnitsRow = { asset_id: string; account_ref: string; txn_date: string; units: string | number | null };
+type ObservationRow = { asset_id: string; account_ref: string; as_of: string; units: string | number | null };
+type PageReader<T> = (assetIds: string[], from: number, to: number) => Promise<T[]>;
+export interface UnitsReaders {
+  ledger: PageReader<UnitsRow>;
+  observations: PageReader<ObservationRow>;
+}
+
+const pageOf =
+  <T>(table: string, columns: string): PageReader<T> =>
+  async (assetIds, from, to) => {
+    const { data, error } = await supabase.from(table).select(columns).in("asset_id", assetIds).order("id").range(from, to);
+    if (error) throw new Error(`${table} lookup failed: ${error.message}`);
+    return (data ?? []) as T[];
+  };
+
+const unitsReaders: UnitsReaders = {
+  ledger: pageOf<UnitsRow>("asset_transactions", "id, asset_id, account_ref, txn_date, units"),
+  observations: pageOf<ObservationRow>("asset_unit_observations", "id, asset_id, account_ref, as_of, units"),
+};
+
+async function readAll<T>(read: PageReader<T>, assetIds: string[]): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const page = await read(assetIds, from, from + PAGE - 1);
+    rows.push(...page);
+    if (page.length < PAGE) return rows;
+  }
+}
+
+/**
+ * Assets no account still holds, so they need no price. Errs toward held: an
+ * account holds if its ledger does not net to zero (below zero means sales
+ * without their purchases), or if its latest statement plus the rows dated
+ * after it is not zero (a history that starts mid-holding; below zero, the
+ * units are unknown but still held).
+ */
+export async function soldOutAssetIds(assetIds: string[], readers: UnitsReaders = unitsReaders): Promise<Set<string>> {
+  const held = new Set<string>();
+  for (let i = 0; i < assetIds.length; i += ID_CHUNK) {
+    const chunk = assetIds.slice(i, i + ID_CHUNK);
+    const [ledger, observations] = await Promise.all([readAll(readers.ledger, chunk), readAll(readers.observations, chunk)]);
+    const statements = new Map<string, ObservationRow>();
+    for (const o of observations) {
+      if (o.units === null) continue;
+      const key = `${o.asset_id}|${o.account_ref}`;
+      const seen = statements.get(key);
+      if (!seen || o.as_of > seen.as_of) statements.set(key, o);
+    }
+    const ledgerUnits = new Map<string, bigint>();
+    const sinceStatement = new Map<string, bigint>();
+    for (const [key, o] of statements) sinceStatement.set(key, toScaled(o.units!));
+    for (const row of ledger) {
+      if (row.units === null) continue;
+      const key = `${row.asset_id}|${row.account_ref}`;
+      const units = toScaled(row.units);
+      ledgerUnits.set(key, (ledgerUnits.get(key) ?? 0n) + units);
+      const statement = statements.get(key);
+      if (statement && row.txn_date > statement.as_of) sinceStatement.set(key, sinceStatement.get(key)! + units);
+    }
+    for (const [key, units] of ledgerUnits) if (!withinTolerance(units, 0n)) held.add(key.split("|")[0]);
+    for (const [key, units] of sinceStatement) if (!withinTolerance(units, 0n)) held.add(key.split("|")[0]);
+  }
+  return new Set(assetIds.filter((id) => !held.has(id)));
 }
 
 export async function assetIdsWithAnyPrice(assetIds: string[]): Promise<Set<string>> {

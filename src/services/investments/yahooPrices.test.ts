@@ -27,6 +27,7 @@ function deps(over: Partial<YahooDeps> & { charts?: Record<string, unknown> } = 
       { id: "us", isin: null, ticker: "AAAA", exchange: "US", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
       { id: "lon", isin: null, ticker: "BBBB", exchange: "LSE", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
     ],
+    soldOut: async () => new Set<string>(),
     latestPrices: async () => new Map(),
     fetchChart: async (symbol) => {
       asked.push(symbol);
@@ -56,6 +57,13 @@ test("each holding gets a live quote saved under its trading date, as Yahoo", as
     { asset_id: "lon", price_date: "2026-12-01", price: "120", source: "yahoo", currency: "USD" },
   ]);
   assert.deepEqual(results, [null]);
+});
+
+test("a holding that has been sold is not quoted", async () => {
+  const { d, saved, asked } = deps({ soldOut: async () => new Set(["lon"]) });
+  assert.deepEqual(await refreshYahooQuotes(d), { priced: 1, skipped: 0, failed: 0 });
+  assert.deepEqual(asked, ["AAAA"]);
+  assert.equal(saved.length, 1);
 });
 
 test("a date Alpha Vantage has already closed is left alone, but an earlier Yahoo quote is replaced", async () => {

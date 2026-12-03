@@ -127,6 +127,7 @@ const alphaFake = (over: Partial<AlphaDeps> & { statusRows?: SourceStatus[]; at?
       { id: "nvda", isin: null, ticker: "ACME", exchange: "US", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
       { id: "wrld", isin: null, ticker: "WRLD", exchange: "LSE", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
     ],
+    soldOut: async () => new Set<string>(),
     assetIdsWithAnyPrice: async () => new Set<string>(),
     statuses: async () => over.statusRows ?? [],
     fetchDaily: async (symbol) => {
@@ -164,6 +165,35 @@ test("a ticker held by two users costs one call, and both holdings get its price
   assert.deepEqual(calls.symbols, ["ACME"]);
   assert.deepEqual(calls.prices.map((p) => p.asset_id).sort(), ["a-user1", "a-user2"]);
   assert.equal(calls.counted, 1);
+});
+
+test("a ticker every holder has sold costs no call", async () => {
+  const { deps, calls } = alphaFake({ soldOut: async () => new Set(["wrld"]) });
+  assert.deepEqual(await refreshAlphaPrices(deps), { calls: 1, priced: 1 });
+  assert.deepEqual(calls.symbols, ["ACME"]);
+});
+
+test("a ticker one user sold and another holds is called once, for the holder", async () => {
+  const { deps, calls } = alphaFake({
+    listAssets: async () => [
+      { id: "a-seller", isin: null, ticker: "ACME", exchange: "US", currency: "USD", created_at: "2026-11-01T00:00:00Z" },
+      { id: "a-holder", isin: null, ticker: "ACME", exchange: "US", currency: "USD", created_at: "2026-11-02T00:00:00Z" },
+    ],
+    soldOut: async () => new Set(["a-seller"]),
+  });
+  assert.deepEqual(await refreshAlphaPrices(deps), { calls: 1, priced: 1 });
+  assert.deepEqual(calls.prices.map((p) => p.asset_id), ["a-holder"]);
+});
+
+test("when every ticker is sold, nothing is called and no lease is taken", async () => {
+  let leased = false;
+  const { deps, calls } = alphaFake({
+    soldOut: async () => new Set(["nvda", "wrld"]),
+    claimLease: async () => { leased = true; return "lease-token"; },
+  });
+  assert.deepEqual(await refreshAlphaPrices(deps), { calls: 0, priced: 0 });
+  assert.equal(calls.symbols.length, 0);
+  assert.equal(leased, false);
 });
 
 test("only one backend instance runs the job at a time", async () => {
