@@ -62,3 +62,41 @@ test("two sheets pointing at the same part are refused", () => {
   );
   assert.throws(() => readWorkbook(storedZip(files)), UnreadableWorkbookError);
 });
+
+const MB = 1024 * 1024;
+const fast = (files: Record<string, string>) => {
+  const started = performance.now();
+  try {
+    readWorkbook(storedZip(files));
+  } catch (err) {
+    assert.ok(err instanceof UnreadableWorkbookError, String(err));
+  }
+  return performance.now() - started;
+};
+const repeat = (piece: string) => piece.repeat(Math.ceil(MB / piece.length));
+
+test("a megabyte of unclosed elements in any part is handled in well under a second", () => {
+  const sheet = (body: string) => `<worksheet><sheetData>${body}</sheetData></worksheet>`;
+  const cases: Record<string, Record<string, string>> = {
+    row: sheetFiles(sheet(repeat('<row r="1">'))),
+    cell: sheetFiles(sheet(`<row r="1">${repeat('<c r="A1">')}</row>`)),
+    value: sheetFiles(sheet(`<row r="1"><c r="A1">${repeat("<v>")}</c></row>`)),
+    inlineText: sheetFiles(sheet(`<row r="1"><c r="A1" t="inlineStr"><is>${repeat("<t>")}</is></c></row>`)),
+    sharedString: { ...sheetFiles(sheet("")), "xl/sharedStrings.xml": `<sst>${repeat("<si>")}</sst>` },
+    sharedText: { ...sheetFiles(sheet("")), "xl/sharedStrings.xml": `<sst><si>${repeat("<t>")}</si></sst>` },
+    sheet: { ...sheetFiles(sheet("")), "xl/workbook.xml": `<workbook><sheets>${repeat("<sheet ")}</sheets></workbook>` },
+    relationship: { ...sheetFiles(sheet("")), "xl/_rels/workbook.xml.rels": `<Relationships>${repeat("<Relationship ")}` },
+    workbookPr: {
+      ...sheetFiles(sheet("")),
+      "xl/workbook.xml": `<workbook>${repeat("<workbookPr ")}<sheets><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    },
+  };
+  for (const [name, files] of Object.entries(cases)) assert.ok(fast(files) < 500, `${name} took too long`);
+});
+
+test("tags split by line breaks are read, and tags that only share a prefix are not mistaken for them", () => {
+  const files = sheetFiles(
+    '<worksheet><cols><col min="1"/></cols><sheetData><row\n r="1"><c\tr="B1"><v>7</v></c></row></sheetData><rowBreaks/><tableParts/></worksheet>',
+  );
+  assert.deepEqual(readWorkbook(storedZip(files)).sheets[0].rows, [[null, "7"]]);
+});
