@@ -10,7 +10,7 @@ const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 const MAX_ROW = 1_048_576;
 const MAX_COLUMN = 16_384;
 /** Rows and cell slots created across the workbook, padding included. */
-const MAX_CELLS = 2_000_000;
+const MAX_CELLS = 500_000;
 const MAX_SHEETS = 50;
 
 export class UnreadableWorkbookError extends Error {
@@ -91,7 +91,46 @@ const unescapeXml = (text: string) =>
     }
   });
 
-const textOf = (xml: string) => [...xml.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((m) => unescapeXml(m[1])).join("");
+const isTagEnd = (ch: string | undefined) => ch === ">" || ch === "/" || ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+
+/**
+ * Each `<tag ...>...</tag>` or `<tag .../>` in order. Found with indexOf, so an
+ * unclosed element fails at once; lazy regexes rescanned to the end of the
+ * part for every unclosed opening, which made a few KB of zip cost minutes.
+ * Workbook parts never nest an element inside one of the same name.
+ */
+function* elements(xml: string, tag: string): Generator<{ attrs: string; inner: string | null }> {
+  const open = `<${tag}`;
+  const close = `</${tag}>`;
+  let pos = 0;
+  for (;;) {
+    const start = xml.indexOf(open, pos);
+    if (start < 0) return;
+    const after = start + open.length;
+    if (!isTagEnd(xml[after])) {
+      pos = after;
+      continue;
+    }
+    const gt = xml.indexOf(">", after);
+    if (gt < 0) throw new UnreadableWorkbookError();
+    if (xml[gt - 1] === "/") {
+      yield { attrs: xml.slice(after, gt - 1), inner: null };
+      pos = gt + 1;
+      continue;
+    }
+    const end = xml.indexOf(close, gt + 1);
+    if (end < 0) throw new UnreadableWorkbookError();
+    yield { attrs: xml.slice(after, gt), inner: xml.slice(gt + 1, end) };
+    pos = end + close.length;
+  }
+}
+
+const firstInner = (xml: string, tag: string): string | undefined => {
+  for (const el of elements(xml, tag)) return el.inner ?? "";
+  return undefined;
+};
+
+const textOf = (xml: string) => [...elements(xml, "t")].map((el) => unescapeXml(el.inner ?? "")).join("");
 
 function columnIndex(ref: string): number {
   const letters = /^[A-Z]+/.exec(ref)?.[0] ?? "A";
@@ -106,17 +145,16 @@ function parseSheet(sheet: string, shared: string[], budget: { cells: number }):
     if (budget.cells < 0) throw new UnreadableWorkbookError();
   };
   const rows: Cell[][] = [];
-  for (const rowMatch of sheet.matchAll(/<row\b([^>]*?)\/>|<row\b([^>]*)>([\s\S]*?)<\/row>/g)) {
-    const attrs = rowMatch[1] ?? rowMatch[2] ?? "";
+  for (const row of elements(sheet, "row")) {
+    const attrs = row.attrs;
     const rowNumber = Number(/\br="(\d+)"/.exec(attrs)?.[1] ?? rows.length + 1);
     if (rowNumber > MAX_ROW) throw new UnreadableWorkbookError();
     const cells: Cell[] = [];
-    for (const cellMatch of (rowMatch[3] ?? "").matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
-      const cellAttrs = cellMatch[1];
-      const inner = cellMatch[2] ?? "";
-      const ref = /\br="([A-Z]+\d+)"/.exec(cellAttrs)?.[1];
-      const type = /\bt="([^"]+)"/.exec(cellAttrs)?.[1];
-      const raw = /<v>([\s\S]*?)<\/v>/.exec(inner)?.[1];
+    for (const cell of elements(row.inner ?? "", "c")) {
+      const inner = cell.inner ?? "";
+      const ref = /\br="([A-Z]+\d+)"/.exec(cell.attrs)?.[1];
+      const type = /\bt="([^"]+)"/.exec(cell.attrs)?.[1];
+      const raw = firstInner(inner, "v");
       let value: Cell = null;
       if (type === "s" && raw !== undefined) value = shared[Number(raw)] ?? null;
       else if (type === "inlineStr") value = textOf(inner);
@@ -154,21 +192,22 @@ export function readWorkbook(bytes: Uint8Array): Workbook {
   if (!workbook || !rels) throw new UnreadableWorkbookError();
 
   const targets = new Map(
-    [...rels.matchAll(/<Relationship\b([^>]*)\/?>/g)].map((m) => [
-      /\bId="([^"]+)"/.exec(m[1])?.[1] ?? "",
-      /\bTarget="([^"]+)"/.exec(m[1])?.[1] ?? "",
+    [...elements(rels, "Relationship")].map((el) => [
+      /\bId="([^"]+)"/.exec(el.attrs)?.[1] ?? "",
+      /\bTarget="([^"]+)"/.exec(el.attrs)?.[1] ?? "",
     ]),
   );
-  const shared = [...(entries.get("xl/sharedStrings.xml")?.toString("utf8") ?? "").matchAll(/<si>([\s\S]*?)<\/si>/g)]
-    .map((m) => textOf(m[1]));
+  const shared = [...elements(entries.get("xl/sharedStrings.xml")?.toString("utf8") ?? "", "si")].map((el) =>
+    textOf(el.inner ?? ""),
+  );
 
   const sheets: Workbook["sheets"] = [];
   const budget = { cells: MAX_CELLS };
   const parts = new Set<string>();
-  for (const m of workbook.matchAll(/<sheet\b([^>]*?)\/?>/g)) {
+  for (const el of elements(workbook, "sheet")) {
     if (sheets.length >= MAX_SHEETS) throw new UnreadableWorkbookError();
-    const name = unescapeXml(/\bname="([^"]*)"/.exec(m[1])?.[1] ?? "");
-    const target = targets.get(/\br:id="([^"]+)"/.exec(m[1])?.[1] ?? "");
+    const name = unescapeXml(/\bname="([^"]*)"/.exec(el.attrs)?.[1] ?? "");
+    const target = targets.get(/\br:id="([^"]+)"/.exec(el.attrs)?.[1] ?? "");
     if (!target) throw new UnreadableWorkbookError();
     const path = target.startsWith("/") ? target.slice(1) : `xl/${target.replace(/^\.\//, "")}`;
     if (parts.has(path)) throw new UnreadableWorkbookError();
@@ -178,7 +217,8 @@ export function readWorkbook(bytes: Uint8Array): Workbook {
     sheets.push({ name, rows: parseSheet(sheet, shared, budget) });
   }
   if (sheets.length === 0) throw new UnreadableWorkbookError();
-  return { sheets, date1904: /<workbookPr\b[^>]*\bdate1904="(1|true)"/.test(workbook) };
+  const props = elements(workbook, "workbookPr").next();
+  return { sheets, date1904: !props.done && /\bdate1904="(1|true)"/.test(props.value.attrs) };
 }
 
 /** Rows of the workbook's first sheet. */
