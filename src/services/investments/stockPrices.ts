@@ -154,6 +154,7 @@ async function fetchAlphaDaily(symbol: string): Promise<unknown> {
 
 export interface AlphaDeps {
   listAssets: typeof store.listAssetsByPriceSource;
+  soldOut: typeof store.soldOutAssetIds;
   assetIdsWithAnyPrice: typeof store.assetIdsWithAnyPrice;
   statuses: typeof store.getSourceStatuses;
   fetchDaily: (symbol: string) => Promise<unknown>;
@@ -169,6 +170,7 @@ export interface AlphaDeps {
 
 const alphaDefaults: AlphaDeps = {
   listAssets: store.listAssetsByPriceSource,
+  soldOut: store.soldOutAssetIds,
   assetIdsWithAnyPrice: store.assetIdsWithAnyPrice,
   statuses: store.getSourceStatuses,
   fetchDaily: fetchAlphaDaily,
@@ -191,7 +193,9 @@ const alphaDefaults: AlphaDeps = {
  */
 export async function refreshAlphaPrices(deps: AlphaDeps = alphaDefaults): Promise<{ calls: number; priced: number }> {
   if (!deps.hasKey()) return { calls: 0, priced: 0 };
-  const assets = (await deps.listAssets("alphavantage")).filter((a) => a.ticker);
+  const listed = (await deps.listAssets("alphavantage")).filter((a) => a.ticker);
+  const soldOut = listed.length === 0 ? new Set<string>() : await deps.soldOut(listed.map((a) => a.id));
+  const assets = listed.filter((a) => !soldOut.has(a.id));
   if (assets.length === 0) return { calls: 0, priced: 0 };
 
   const now = deps.now();

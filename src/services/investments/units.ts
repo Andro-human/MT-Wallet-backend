@@ -35,11 +35,16 @@ export function withinTolerance(a: bigint, b: bigint): boolean {
 }
 
 const LOOSE_DECIMAL_RE = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
+/** `units numeric(24,8)` holds 16 integer digits; amounts hold fewer. */
+const MAX_INTEGER_DIGITS = 16;
+const MAX_SCALE = 40;
 
 /**
  * Decimal text (plain or exponent form, as spreadsheets store it) rounded
  * half away from zero to `places`, in canonical form. Exact: no float
- * arithmetic. Null when the text is not a number.
+ * arithmetic. Null when the text is not a number, or not one a statement can
+ * hold (more than 16 integer digits or 40 decimals): an exponent like 1e300000000
+ * would otherwise build a 300-million-digit number on the event loop.
  */
 export function roundDecimal(raw: string | number | null | undefined, places: number): string | null {
   if (raw === null || raw === undefined) return null;
@@ -49,6 +54,7 @@ export function roundDecimal(raw: string | number | null | undefined, places: nu
   const [, sign, whole = "", fraction = "", exponentText] = match;
   let digits = (whole + fraction).replace(/^0+(?=\d)/, "") || "0";
   let scale = fraction.length - Number(exponentText ?? 0);
+  if (scale > MAX_SCALE || digits.length - scale > MAX_INTEGER_DIGITS) return null;
   if (scale < 0) {
     digits += "0".repeat(-scale);
     scale = 0;
@@ -62,6 +68,7 @@ export function roundDecimal(raw: string | number | null | undefined, places: nu
   }
   const magnitude = value.toString().padStart(places + 1, "0");
   const intPart = places === 0 ? magnitude : magnitude.slice(0, -places);
+  if (intPart.length > MAX_INTEGER_DIGITS) return null;
   const fracPart = places === 0 ? "" : magnitude.slice(-places).replace(/0+$/, "");
   const result = fracPart ? `${intPart}.${fracPart}` : intPart;
   return sign === "-" && value !== 0n ? `-${result}` : result;
@@ -101,9 +108,14 @@ export function divideDecimal(a: string, b: string, places: number): string {
   return formatScaled(roundedDivide(numerator, denominator), places);
 }
 
-/** a x b rounded half away from zero to `places`, exactly. */
-export function multiplyDecimal(a: string, b: string, places: number): string {
+/** a x b rounded half away from zero to `places`, exactly, as a scaled integer. */
+export function multiplyScaled(a: string, b: string, places: number): bigint {
   const precision = 12;
   const product = scaledAt(a, precision) * scaledAt(b, precision);
-  return formatScaled(roundedDivide(product * 10n ** BigInt(places), 10n ** BigInt(2 * precision)), places);
+  return roundedDivide(product * 10n ** BigInt(places), 10n ** BigInt(2 * precision));
+}
+
+/** a x b rounded half away from zero to `places`, exactly. */
+export function multiplyDecimal(a: string, b: string, places: number): string {
+  return formatScaled(multiplyScaled(a, b, places), places);
 }

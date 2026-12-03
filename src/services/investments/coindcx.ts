@@ -6,7 +6,7 @@ import type {
   SchemeSummary,
 } from "./casNormalize.js";
 import { excelDateTime, type Cell, type Workbook } from "./xlsx.js";
-import { formatScaled, multiplyDecimal, roundDecimal, scaledAt } from "./units.js";
+import { formatScaled, multiplyScaled, roundDecimal, scaledAt } from "./units.js";
 
 /**
  * CoinDCX Trade Report (.xlsx, one per financial year). Sheet 1 is a cover
@@ -230,7 +230,7 @@ export function normalizeCoinDcx(wb: Workbook, today: string): CoinDcxNormalized
       refusals.push({ code: "unsupported_coin", message: `${t.line}: ${t.coin} is priced below ₹0.0001, which cannot be valued yet.` });
       continue;
     }
-    const expectedGross = scaledAt(multiplyDecimal(t.price, t.units, 6), 6);
+    const expectedGross = multiplyScaled(t.price, t.units, 6);
     if (abs(expectedGross - gross) * 10_000n > gross * GROSS_TOLERANCE_BPS) {
       refusals.push({ code: "checks_failed", message: `${t.line}: price times quantity does not match the gross amount.` });
       continue;

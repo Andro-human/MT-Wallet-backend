@@ -62,6 +62,7 @@ async function fetchYahooChart(symbol: string): Promise<unknown> {
 
 export interface YahooDeps {
   listAssets: typeof store.listAssetsByPriceSource;
+  soldOut: typeof store.soldOutAssetIds;
   latestPrices: typeof store.latestPrices;
   fetchChart: (symbol: string) => Promise<unknown>;
   upsertPrices: typeof store.upsertPrices;
@@ -72,6 +73,7 @@ export interface YahooDeps {
 
 const defaults: YahooDeps = {
   listAssets: store.listAssetsByPriceSource,
+  soldOut: store.soldOutAssetIds,
   latestPrices: store.latestPrices,
   fetchChart: fetchYahooChart,
   upsertPrices: store.upsertPrices,
@@ -82,7 +84,9 @@ const defaults: YahooDeps = {
 
 /** Saves what it can, then throws if any holding had no quote, so the button can say so. */
 export async function refreshYahooQuotes(deps: YahooDeps = defaults): Promise<{ priced: number; skipped: number; failed: number }> {
-  const assets = (await deps.listAssets("alphavantage")).filter((a) => a.ticker);
+  const listed = (await deps.listAssets("alphavantage")).filter((a) => a.ticker);
+  const soldOut = listed.length === 0 ? new Set<string>() : await deps.soldOut(listed.map((a) => a.id));
+  const assets = listed.filter((a) => !soldOut.has(a.id));
   if (assets.length === 0) return { priced: 0, skipped: 0, failed: 0 };
   const [status] = (await deps.statuses(YAHOO_SOURCE)).filter((s) => s.source === YAHOO_SOURCE);
   if (deps.now().getTime() - lastAttempt(status) < FORCED_GAP_MS) return { priced: 0, skipped: assets.length, failed: 0 };
