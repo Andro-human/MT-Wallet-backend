@@ -138,3 +138,24 @@ test("a month with no transactions section still reads, with no movements", () =
   assert.deepEqual(refusals, []);
   assert.deepEqual(s?.movements, []);
 });
+
+test("an idle second demat account whose section says it has no transactions does not block the statement", () => {
+  const idle = [
+    item(1, 760, 100, "STATEMENT OF TRANSACTIONS FOR THE PERIOD FROM 01-10-2026 TO 31-10-2026", 300),
+    item(1, 745, 100, "No Transaction during the period", 150),
+    item(1, 735, 100, "Nil Holding", 60),
+  ];
+  const active = statement([{ page: 1, y: 600, r: { isin: FUND_A, op: "100.000", cr: "60.500", cl: "160.500" } }]);
+  const { statement: s, refusals } = normalizeCdsl(parsed(), [...idle, ...active], "secret", PAN);
+  assert.deepEqual(refusals, []);
+  assert.equal(s?.movements.length, 1);
+});
+
+test("a headerless section without the no-transactions line, or one that claims both, is still refused", () => {
+  const bare = [item(1, 760, 100, "STATEMENT OF TRANSACTIONS FOR THE PERIOD FROM 01-10-2026 TO 31-10-2026", 300), item(1, 745, 100, "Nil Holding", 60)];
+  assert.equal(normalizeCdsl(parsed(), [...bare, ...statement(ROWS.slice(0, 1))], "secret", PAN).refusals[0]?.code, "unreadable");
+  const both = statement(ROWS.slice(0, 1)).flatMap((i) =>
+    i.str.startsWith("STATEMENT OF TRANSACTIONS") ? [i, item(1, 690, 100, "No Transaction during the period", 150)] : [i],
+  );
+  assert.equal(normalizeCdsl(parsed(), both, "secret", PAN).refusals[0]?.code, "unreadable");
+});
