@@ -110,6 +110,8 @@ type RawRow = {
   text: string[];
 };
 
+const NO_TRANSACTIONS_RE = /\bNo Transaction during the period\b/i;
+
 /** Description lines sit above and below their row; a line belongs to the nearest row on its page within this distance. */
 const DESCRIPTION_REACH = 30;
 
@@ -129,16 +131,18 @@ export function movementKind(units: bigint, text: string[]): MovementKind {
  * Rows of every "statement of transactions" section, by right edge against the header's columns.
  * Null when the layout is not the one this reads: a section without its column header, or a
  * column header outside any section. Either would otherwise read as a month with no movements.
+ * A section that says it has no transactions (an idle demat account) is empty, not headerless.
  */
 function readMovements(items: PdfItem[]): RawRow[] | null {
   const rows: RawRow[] = [];
   const loose: { page: number; y: number; text: string[] }[] = [];
   let boId: string | null = null;
   let inSection = false;
+  let saysEmpty = false;
   let cols: Columns | null = null;
   let isin: string | null = null;
   const closeSection = () => {
-    const headerless = inSection && !cols;
+    const headerless = inSection && !cols && !saysEmpty;
     inSection = false;
     return headerless;
   };
@@ -152,6 +156,7 @@ function readMovements(items: PdfItem[]): RawRow[] | null {
     if (joined.includes("STATEMENT OF TRANSACTIONS FOR THE PERIOD")) {
       if (closeSection()) return null;
       inSection = true;
+      saysEmpty = false;
       cols = null;
       isin = null;
       continue;
@@ -167,7 +172,12 @@ function readMovements(items: PdfItem[]): RawRow[] | null {
       if (isHeader) return null;
       continue;
     }
+    if (!cols && NO_TRANSACTIONS_RE.test(joined)) {
+      saysEmpty = true;
+      continue;
+    }
     if (isHeader) {
+      if (saysEmpty) return null;
       cols = { security: at("Security") ?? date - 185, date, credit, debit, closing, duty };
       continue;
     }
