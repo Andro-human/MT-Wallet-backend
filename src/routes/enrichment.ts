@@ -113,7 +113,7 @@ router.get("/pending", async (req: Request, res: Response) => {
         // Resolved here so the agent never has to reason about why a row came
         // back. A backfill re-offer gets its missing fields filled in and its
         // settled category left alone.
-        suggest_category: maySuggestCategory(p.reason),
+        suggest_category: maySuggestCategory(p.reason, p.split),
       })),
     });
   } catch (err) {
@@ -150,7 +150,7 @@ router.post("/submit", async (req: Request, res: Response) => {
     const slugs = new Set((cats.data ?? []).map((c: { slug: string }) => c.slug.toLowerCase()));
 
     const { accepted, errors } = verifyEnrichment(parsed.data, offered, slugs, {
-      suggestableIds: new Set(mine.filter((p) => maySuggestCategory(p.reason)).map((p) => p.id)),
+      suggestableIds: new Set(mine.filter((p) => maySuggestCategory(p.reason, p.split)).map((p) => p.id)),
       knownSubscriptionIds: new Set(subscriptions.map((s) => s.id)),
     });
     if (accepted.length === 0) {
