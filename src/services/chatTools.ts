@@ -173,7 +173,19 @@ const inPeriod = (p: Period) => (t: LedgerTxn) => t.day >= p.from && t.day <= p.
 const countedAs = (kind: KindFilter) => (t: LedgerTxn) =>
   t.status === "counted" && (kind === "all" || t.kind === kind);
 
-const unfiltered = (f: TxnFilter) => Object.values(f).every((v) => v == null || v === "");
+const FILTER_KEYS: Record<keyof TxnFilter, true> = {
+  category: true,
+  group: true,
+  text: true,
+  min_amount: true,
+  max_amount: true,
+  account: true,
+};
+
+/** Reads the filter's own fields only: the chat route hands over its whole
+ *  argument object, which always carries a period, kind and limit as well. */
+const unfiltered = (f: TxnFilter) =>
+  (Object.keys(FILTER_KEYS) as (keyof TxnFilter)[]).every((k) => f[k] == null || f[k] === "");
 
 /** A month's cashback counts in a period when the month's 1st is inside it,
  *  the same rule as the app's month_summary. It lowers total spent only, never

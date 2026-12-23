@@ -16,6 +16,7 @@ import {
   monthReview,
   type SubscriptionRow,
   type StoredMonthSummary,
+  type TxnFilter,
 } from "./chatTools.js";
 import { attributeTo, buildBudgetIndex, monthlyCeiling, standingForMonth, type BudgetDef } from "./budgetMath.js";
 
@@ -706,6 +707,24 @@ test("cashback lowers the month it names in every spending total, never a catego
   assert.equal(search(ledger, { period: sep }).spent_total, 3754);
   assert.equal(monthReview(ledger, "2026-09", null, []).live_totals.spent, 3754);
   assert.equal(overview(ledger, "2026-10-13", [], 0, 0).months[0].spent, 3754);
+});
+
+test("cashback still comes off when the filter object carries the route's other arguments", () => {
+  const ledger = ledgerOf([
+    txn("food", "2026-09-05", 300),
+    credit("cb", "2026-10-03", 50, { cashback_month: "2026-09-01" }),
+  ]);
+  const sep = { from: "2026-09-01", to: "2026-09-30" };
+  const asTheRouteSendsIt = { from: sep.from, to: sep.to, group_by: "none", kind: "expense", limit: 50 } as TxnFilter;
+
+  const total = summary(ledger, { period: sep, filter: asTheRouteSendsIt });
+  assert.equal(total.total, 250);
+  assert.equal(total.cashback, 50);
+  assert.equal(search(ledger, { period: sep, filter: asTheRouteSendsIt }).spent_total, 250);
+
+  const filtered = { ...asTheRouteSendsIt, category: "Food & Dining" };
+  assert.equal(summary(ledger, { period: sep, filter: filtered }).total, 300);
+  assert.equal(search(ledger, { period: sep, filter: filtered }).spent_total, 300);
 });
 
 test("a cashback larger than the month's spending floors the total at zero", () => {
