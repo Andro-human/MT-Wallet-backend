@@ -1,0 +1,317 @@
+{
+  "payload": {
+    "month": "2026-09",
+    "timezone": "Asia/Kolkata",
+    "totals": {
+      "spent": 7195.75,
+      "income": 90000,
+      "cashback": 120
+    },
+    "items": [
+      {
+        "key": "group:g-trip",
+        "kind": "group",
+        "name": "Hill trip",
+        "slug": null,
+        "total": 4200,
+        "txns": [
+          {
+            "n": 4,
+            "d": "2026-09-10",
+            "merchant": "Hotel",
+            "note": "stay",
+            "amount": 4200
+          }
+        ],
+        "fingerprint": "7bad6afefe4c776f",
+        "needs_regen": true
+      },
+      {
+        "key": "cat:cat-shopping",
+        "kind": "category",
+        "name": "Shopping",
+        "slug": "shopping",
+        "total": 1700,
+        "txns": [
+          {
+            "n": 3,
+            "d": "2026-09-05",
+            "merchant": "Shop",
+            "note": "shoes",
+            "amount": 700,
+            "refunded": 300
+          },
+          {
+            "n": 5,
+            "d": "2026-09-12",
+            "merchant": "Store",
+            "note": "tv part 1",
+            "amount": 600,
+            "c": "c1"
+          },
+          {
+            "n": 6,
+            "d": "2026-09-12",
+            "merchant": "Store",
+            "note": "tv part 2",
+            "amount": 400,
+            "c": "c1"
+          }
+        ],
+        "fingerprint": "5d8b14cfd2bb98f5",
+        "needs_regen": true
+      },
+      {
+        "key": "cat:cat-grocery",
+        "kind": "category",
+        "name": "Groceries",
+        "slug": "groceries",
+        "total": 840,
+        "txns": [
+          {
+            "n": 2,
+            "d": "2026-09-03",
+            "merchant": "Quickmart",
+            "note": "milk + chips + detergent",
+            "amount": 840
+          }
+        ],
+        "fingerprint": "bf7e53cda44629e5",
+        "needs_regen": true
+      },
+      {
+        "key": "cat:cat-food",
+        "kind": "category",
+        "name": "Food & Dining",
+        "slug": "food",
+        "total": 320.5,
+        "txns": [
+          {
+            "n": 1,
+            "d": "2026-09-03",
+            "merchant": "Cafe",
+            "note": " thali ",
+            "amount": 320.5
+          }
+        ],
+        "fingerprint": "bd157f59800b9a9b",
+        "needs_regen": true
+      },
+      {
+        "key": "cat:uncategorized",
+        "kind": "category",
+        "name": "Uncategorized",
+        "slug": "uncategorized",
+        "total": 75.25,
+        "txns": [
+          {
+            "n": 7,
+            "d": "2026-09-14",
+            "merchant": null,
+            "note": null,
+            "amount": 75.25
+          }
+        ],
+        "fingerprint": "d469e6ede95b22d4",
+        "needs_regen": true
+      },
+      {
+        "key": "cat:cat-removed",
+        "kind": "category",
+        "name": "Uncategorized",
+        "slug": "uncategorized",
+        "total": 60,
+        "txns": [
+          {
+            "n": 8,
+            "d": "2026-09-15",
+            "merchant": "Kiosk",
+            "note": "tea",
+            "amount": 60
+          }
+        ],
+        "fingerprint": "3dde6f6dd98c1f67",
+        "needs_regen": true
+      }
+    ],
+    "days": [
+      {
+        "day": "2026-09-15",
+        "total": 60,
+        "notes_fingerprint": "3dde6f6dd98c1f67",
+        "has_summary": false,
+        "summary_stale": false,
+        "summary_locked": false,
+        "needs_summary": true,
+        "txns": [
+          {
+            "n": 8,
+            "d": "2026-09-15",
+            "merchant": "Kiosk",
+            "note": "tea",
+            "amount": 60
+          }
+        ]
+      },
+      {
+        "day": "2026-09-14",
+        "total": 75.25,
+        "notes_fingerprint": "d469e6ede95b22d4",
+        "has_summary": false,
+        "summary_stale": false,
+        "summary_locked": false,
+        "needs_summary": true,
+        "txns": [
+          {
+            "n": 7,
+            "d": "2026-09-14",
+            "merchant": null,
+            "note": null,
+            "amount": 75.25
+          }
+        ]
+      },
+      {
+        "day": "2026-09-12",
+        "total": 1000,
+        "notes_fingerprint": "47cc88559407e8e3",
+        "has_summary": false,
+        "summary_stale": false,
+        "summary_locked": false,
+        "needs_summary": true,
+        "txns": [
+          {
+            "n": 5,
+            "d": "2026-09-12",
+            "merchant": "Store",
+            "note": "tv part 1",
+            "amount": 600,
+            "c": "c1"
+          },
+          {
+            "n": 6,
+            "d": "2026-09-12",
+            "merchant": "Store",
+            "note": "tv part 2",
+            "amount": 400,
+            "c": "c1"
+          }
+        ]
+      },
+      {
+        "day": "2026-09-10",
+        "total": 4200,
+        "notes_fingerprint": "7bad6afefe4c776f",
+        "has_summary": true,
+        "summary_stale": true,
+        "summary_locked": true,
+        "needs_summary": false,
+        "txns": [
+          {
+            "n": 4,
+            "d": "2026-09-10",
+            "merchant": "Hotel",
+            "note": "stay",
+            "amount": 4200
+          }
+        ]
+      },
+      {
+        "day": "2026-09-05",
+        "total": 700,
+        "notes_fingerprint": "10456dfcbc96cdcf",
+        "has_summary": false,
+        "summary_stale": false,
+        "summary_locked": false,
+        "needs_summary": true,
+        "txns": [
+          {
+            "n": 3,
+            "d": "2026-09-05",
+            "merchant": "Shop",
+            "note": "shoes",
+            "amount": 700
+          }
+        ]
+      },
+      {
+        "day": "2026-09-03",
+        "total": 1160.5,
+        "notes_fingerprint": "7122ccf3c8b9020c",
+        "has_summary": true,
+        "summary_stale": true,
+        "summary_locked": false,
+        "needs_summary": true,
+        "txns": [
+          {
+            "n": 1,
+            "d": "2026-09-03",
+            "merchant": "Cafe",
+            "note": " thali ",
+            "amount": 320.5
+          },
+          {
+            "n": 2,
+            "d": "2026-09-03",
+            "merchant": "Quickmart",
+            "note": "milk + chips + detergent",
+            "amount": 840
+          }
+        ]
+      }
+    ],
+    "income_lines": [
+      {
+        "d": "2026-09-01",
+        "merchant": "Employer",
+        "note": "salary",
+        "amount": 90000
+      }
+    ],
+    "excluded": {
+      "duplicates": 1,
+      "fullyRefunded": 1,
+      "notCounted": 1
+    },
+    "known_slice_labels": [
+      "Eating out"
+    ],
+    "known_group_labels": [
+      "Weekday lunches"
+    ]
+  },
+  "idByOrdinal": [
+    [
+      1,
+      "t-lunch"
+    ],
+    [
+      2,
+      "t-order"
+    ],
+    [
+      3,
+      "t-refunded"
+    ],
+    [
+      4,
+      "t-trip"
+    ],
+    [
+      5,
+      "t-pay-1"
+    ],
+    [
+      6,
+      "t-pay-2"
+    ],
+    [
+      7,
+      "t-loose"
+    ],
+    [
+      8,
+      "t-deleted-cat"
+    ]
+  ]
+}

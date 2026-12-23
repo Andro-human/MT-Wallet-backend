@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { supabase } from "./supabase.js";
+import { categoryShares, type SplitPart } from "./splitMath.js";
 
 /**
  * The agent-facing monthly review pipeline. Code owns every number:
@@ -38,6 +39,14 @@ export interface PayloadTxn {
    *  Without this the agent counts rows: August's review said "37 orders" for a
    *  set that was 30 once combining was applied. */
   c?: string;
+  /** Split tag. Rows sharing one are the category shares of ONE transaction,
+   *  each listed under its own category. `amount` is that share and `note`
+   *  names the parts in it. */
+  s?: string;
+  /** With `s`: what the whole transaction came to after refunds. */
+  of?: number;
+  /** With `s`: the share is the app's estimate, not a figure the user entered. */
+  est?: true;
 }
 export interface PayloadItem {
   key: string;
@@ -49,7 +58,9 @@ export interface PayloadItem {
    *  the group labels read — membership, net amount, note, merchant, combine
    *  tag — so an edited note or a late refund reopens the item while an
    *  untouched category stays closed. Keyed on transaction id, not ordinal, so
-   *  a transaction added elsewhere in the month does not invalidate it. */
+   *  a transaction added elsewhere in the month does not invalidate it. A row
+   *  that is not split must keep the key it has always had, or every stored
+   *  item reopens. */
   fingerprint: string;
   /** Resolved by code, exactly like a day's needs_summary: submit a grouping
    *  for this item if and only if this is true. Everything else is carried
@@ -63,8 +74,10 @@ export interface PayloadDay {
   /** Digest of every input the day's summary reads: membership, net amount,
    *  merchant, combine tag and note. Any edit to one of them is the signal to
    *  rewrite a day already summarised. Keyed on transaction id, not ordinal, so
-   *  inserting a transaction on another day does not invalidate it. The name
-   *  predates amounts and merchants being in it; the column shares it. */
+   *  inserting a transaction on another day does not invalidate it. One entry
+   *  per transaction however it is split, so splitting one does not reopen its
+   *  day. The name predates amounts and merchants being in it; the column
+   *  shares it. */
   notes_fingerprint: string;
   /** A summary already exists for this day. */
   has_summary: boolean;
@@ -221,6 +234,7 @@ export async function buildReviewPayloadWithIds(userId: string, month: string): 
     priorSummaries,
     storedBreakdowns,
     cashbackRows,
+    parts,
   ] = await Promise.all([
       fetchAll<any>(
         "transactions",
@@ -260,7 +274,83 @@ export async function buildReviewPayloadWithIds(userId: string, month: string): 
       fetchAll<any>("transactions", "id, amount", (q) =>
         q.eq("user_id", userId).eq("cashback_month", `${month}-01`),
       ),
+      fetchAll<ReviewPart>(
+        "transaction_parts",
+        "id, transaction_id, position, label, category_id, amount, amount_entered",
+        (q) => q.eq("user_id", userId),
+      ),
     ]);
+
+  return assembleReviewPayload({
+    month,
+    txnsRaw,
+    refundLinks,
+    duplicateLinks,
+    combinedRows,
+    categories,
+    groups,
+    existingDays,
+    priorSummaries,
+    storedBreakdowns,
+    cashbackRows,
+    parts,
+  });
+}
+
+export interface ReviewPart extends SplitPart {
+  transaction_id: string;
+}
+
+export interface ReviewInputs {
+  month: string;
+  txnsRaw: {
+    id: string;
+    amount: number | string;
+    merchant: string | null;
+    notes: string | null;
+    transacted_at: string;
+    direction?: string | null;
+    is_expense: boolean | null;
+    is_income: boolean | null;
+    category_id: string | null;
+    group_id: string | null;
+    cashback_month?: string | null;
+  }[];
+  refundLinks: { original_transaction_id: string; refund_transaction_id: string; linked_amount: number | string | null }[];
+  duplicateLinks: { duplicate_transaction_id: string }[];
+  combinedRows: { combine_id: string; transaction_id: string }[];
+  categories: { id: string; name: string; slug: string }[];
+  groups: { id: string; name: string }[];
+  existingDays: { day: string; notes_fingerprint: string | null; model: string | null }[];
+  priorSummaries: { spend_slices?: { label: string }[] | null; category_breakdowns?: { groups?: { label: string }[] }[] | null }[];
+  storedBreakdowns: StoredBreakdown[];
+  cashbackRows: { id: string; amount: number | string }[];
+  parts?: ReviewPart[];
+}
+
+/** Everything the payload computes, with nothing fetched, so a fixed set of
+ *  rows can pin its output. */
+export function assembleReviewPayload(inputs: ReviewInputs): BuiltPayload {
+  const {
+    month,
+    txnsRaw,
+    refundLinks,
+    duplicateLinks,
+    combinedRows,
+    categories,
+    groups,
+    existingDays,
+    priorSummaries,
+    storedBreakdowns,
+    cashbackRows,
+  } = inputs;
+
+  const partsByTxn = new Map<string, Map<number, ReviewPart>>();
+  for (const p of inputs.parts ?? []) {
+    let byPosition = partsByTxn.get(p.transaction_id);
+    if (!byPosition) partsByTxn.set(p.transaction_id, (byPosition = new Map()));
+    byPosition.set(p.position, p);
+  }
 
   // Short, stable per-payload tags so the agent can see which rows are one
   // purchase without carrying uuids around.
@@ -297,6 +387,7 @@ export async function buildReviewPayloadWithIds(userId: string, month: string): 
   let totalSpent = 0;
   let totalIncome = 0;
   let n = 0;
+  let splitCount = 0;
   const idByOrdinal = new Map<number, string>();
 
   for (const t of txnsRaw) {
@@ -327,53 +418,94 @@ export async function buildReviewPayloadWithIds(userId: string, month: string): 
     }
     totalSpent = round2(totalSpent + net);
 
-    let key: string, kind: "group" | "category", name: string, slug: string | null;
+    const dayKey = istDay(t.transacted_at);
+    const note = (t.notes ?? "").trim();
+    const merchant = t.merchant ?? null;
+    const combine = combineTag.get(t.id);
+    const wholeKey = `${t.id}:${net}:${merchant ?? ""}:${combine ?? ""}:${note}`;
+
+    interface Line {
+      key: string;
+      kind: "group" | "category";
+      name: string;
+      slug: string | null;
+      amount: number;
+      note: string | null;
+      fingerprintKey: string;
+      tags: Pick<PayloadTxn, "s" | "of" | "est">;
+    }
+    const lines: Line[] = [];
     if (t.group_id) {
-      key = `group:${t.group_id}`;
-      kind = "group";
-      name = groupById.get(t.group_id)?.name ?? "Unknown Group";
-      slug = null;
+      lines.push({
+        key: `group:${t.group_id}`,
+        kind: "group",
+        name: groupById.get(t.group_id)?.name ?? "Unknown Group",
+        slug: null,
+        amount: net,
+        note: t.notes ?? null,
+        fingerprintKey: wholeKey,
+        tags: {},
+      });
     } else {
-      const cat = t.category_id ? catById.get(t.category_id) : null;
-      key = `cat:${t.category_id ?? "uncategorized"}`;
-      kind = "category";
-      name = cat?.name ?? "Uncategorized";
-      slug = cat?.slug ?? "uncategorized";
+      const parts = partsByTxn.get(t.id);
+      const shares = categoryShares(t, net, parts ? [...parts.values()] : undefined);
+      const tag = shares.length > 1 ? `s${++splitCount}` : null;
+      for (const share of shares) {
+        const cat = share.category_id ? catById.get(share.category_id) : null;
+        const categoryKey = share.category_id ?? "uncategorized";
+        const labels = share.labels.join(" + ");
+        lines.push({
+          key: `cat:${categoryKey}`,
+          kind: "category",
+          name: cat?.name ?? "Uncategorized",
+          slug: cat?.slug ?? "uncategorized",
+          amount: share.amount,
+          note: tag ? labels : (t.notes ?? null),
+          fingerprintKey: tag
+            ? `${t.id}/${categoryKey}:${share.amount}:${merchant ?? ""}:${combine ?? ""}:${labels}`
+            : wholeKey,
+          tags: tag ? { s: tag, of: net, ...(share.estimated ? { est: true as const } : {}) } : {},
+        });
+      }
     }
 
-    const item = itemsByKey.get(key) ?? { key, kind, name, slug, total: 0, txns: [] };
-    n += 1;
-    idByOrdinal.set(n, t.id);
-    item.txns.push({
-      n,
-      d: istDay(t.transacted_at),
-      merchant: t.merchant ?? null,
-      note: t.notes ?? null,
-      amount: net,
-      ...(refundTotals[t.id] ? { refunded: round2(refundTotals[t.id]) } : {}),
-      ...(combineTag.has(t.id) ? { c: combineTag.get(t.id)! } : {}),
-    });
-    item.total = round2(item.total + net);
-    itemsByKey.set(key, item);
-
-    const note = (t.notes ?? "").trim();
-    const keys = itemKeys.get(key) ?? [];
-    keys.push(`${t.id}:${net}:${t.merchant ?? ""}:${combineTag.get(t.id) ?? ""}:${note}`);
-    itemKeys.set(key, keys);
-
-    const dayKey = istDay(t.transacted_at);
     const day = dayAcc.get(dayKey) ?? { total: 0, txns: [], rows: [] };
     day.total = round2(day.total + net);
-    day.txns.push({
-      n,
-      d: dayKey,
-      merchant: t.merchant ?? null,
-      note: t.notes ?? null,
-      amount: net,
-      ...(combineTag.has(t.id) ? { c: combineTag.get(t.id)! } : {}),
-    });
-    day.rows.push({ id: t.id, net, merchant: t.merchant ?? null, combine: combineTag.get(t.id), note });
+    day.rows.push({ id: t.id, net, merchant, combine, note });
     dayAcc.set(dayKey, day);
+
+    for (const line of lines) {
+      const item = itemsByKey.get(line.key) ?? {
+        key: line.key,
+        kind: line.kind,
+        name: line.name,
+        slug: line.slug,
+        total: 0,
+        txns: [],
+      };
+      n += 1;
+      idByOrdinal.set(n, t.id);
+      const row: PayloadTxn = {
+        n,
+        d: dayKey,
+        merchant,
+        note: line.note,
+        amount: line.amount,
+        ...(combine ? { c: combine } : {}),
+        ...line.tags,
+      };
+      // A refund belongs to the whole transaction, so no single share carries it.
+      const refunded = !line.tags.s && refundTotals[t.id] ? { refunded: round2(refundTotals[t.id]) } : {};
+      item.txns.push({ ...row, ...refunded });
+      item.total = round2(item.total + line.amount);
+      itemsByKey.set(line.key, item);
+
+      const keys = itemKeys.get(line.key) ?? [];
+      keys.push(line.fingerprintKey);
+      itemKeys.set(line.key, keys);
+
+      day.txns.push(row);
+    }
   }
 
   const storedDays = new Map<string, { notes_fingerprint: string | null; model: string | null }>(
@@ -508,6 +640,16 @@ function pushError(errors: string[], msg: string) {
   else if (errors.length === MAX_ERRORS) errors.push("(further errors truncated)");
 }
 
+/** Ordinal to split tag, for the rows that are one share of a split
+ *  transaction. Two ordinals with the same tag are one transaction. */
+export type SplitTags = Map<number, string>;
+
+const splitTagsOf = (txns: PayloadTxn[]): SplitTags =>
+  new Map(txns.flatMap((t) => (t.s ? [[t.n, t.s] as const] : [])));
+
+const wholeAmountsOf = (txns: PayloadTxn[]): number[] =>
+  txns.flatMap((t) => (t.of === undefined ? [] : [t.of]));
+
 export function reconcilePartition(
   scope: string,
   txnsByN: Map<number, number>,
@@ -515,13 +657,14 @@ export function reconcilePartition(
   expectedTotal: number,
   errors: string[],
   idByOrdinal?: Map<number, string>,
+  splitTags?: SplitTags,
 ): ReconciledGroup[] {
   const seen = new Set<number>();
   const out: ReconciledGroup[] = [];
   for (const g of groups) {
     let sum = 0;
-    let count = 0;
-    const ids: string[] = [];
+    const counted = new Set<number | string>();
+    const ids = new Set<string>();
     for (const o of g.ordinals) {
       if (!txnsByN.has(o)) {
         pushError(errors, `${scope}: ordinal ${o} in "${g.label}" is not in scope`);
@@ -533,16 +676,16 @@ export function reconcilePartition(
       }
       seen.add(o);
       sum = round2(sum + txnsByN.get(o)!);
-      count++;
+      counted.add(splitTags?.get(o) ?? o);
       const id = idByOrdinal?.get(o);
-      if (id) ids.push(id);
+      if (id) ids.add(id);
     }
-    if (count > 0) {
+    if (counted.size > 0) {
       out.push({
         label: g.label,
         amount: round2(sum),
-        count,
-        ...(idByOrdinal && { txn_ids: ids }),
+        count: counted.size,
+        ...(idByOrdinal && { txn_ids: [...ids] }),
         ...(g.one_liner !== undefined && { one_liner: g.one_liner }),
       });
     }
@@ -602,15 +745,19 @@ export function reconcileParts(
   amountByN: Map<number, number>,
   errors: string[],
   idByOrdinal?: Map<number, string>,
+  splitTags?: SplitTags,
 ): ReconciledGroup[] {
   const mine = new Set(sliceOrdinals);
   const claimed = new Set<number>();
   const out: ReconciledGroup[] = [];
+  const txnsIn = (ordinals: number[]) => new Set(ordinals.map((o) => splitTags?.get(o) ?? o)).size;
+  const idsOf = (ordinals: number[]) => [
+    ...new Set(ordinals.map((o) => idByOrdinal?.get(o)).filter((v): v is string => !!v)),
+  ];
 
   for (const p of parts) {
     let sum = 0;
-    let count = 0;
-    const ids: string[] = [];
+    const taken: number[] = [];
     for (const o of p.ordinals) {
       if (!mine.has(o)) {
         pushError(errors, `${scope}: ordinal ${o} in part "${p.label}" is not in that slice`);
@@ -622,20 +769,27 @@ export function reconcileParts(
       }
       claimed.add(o);
       sum = round2(sum + (amountByN.get(o) ?? 0));
-      count++;
-      const id = idByOrdinal?.get(o);
-      if (id) ids.push(id);
+      taken.push(o);
     }
-    if (count > 0) {
-      out.push({ label: p.label, amount: round2(sum), count, ...(idByOrdinal && { txn_ids: ids }) });
+    if (taken.length > 0) {
+      out.push({
+        label: p.label,
+        amount: round2(sum),
+        count: txnsIn(taken),
+        ...(idByOrdinal && { txn_ids: idsOf(taken) }),
+      });
     }
   }
 
   const rest = sliceOrdinals.filter((o) => !claimed.has(o));
   if (out.length > 0 && rest.length > 0) {
     const amount = round2(rest.reduce((t, o) => t + (amountByN.get(o) ?? 0), 0));
-    const ids = rest.map((o) => idByOrdinal?.get(o)).filter((v): v is string => !!v);
-    out.push({ label: "Everything else", amount, count: rest.length, ...(idByOrdinal && { txn_ids: ids }) });
+    out.push({
+      label: "Everything else",
+      amount,
+      count: txnsIn(rest),
+      ...(idByOrdinal && { txn_ids: idsOf(rest) }),
+    });
   }
 
   const summed = round2(out.reduce((t, g) => t + g.amount, 0));
@@ -703,11 +857,19 @@ export function reconcileDays(
     }
     const byN = new Map(day.txns.map((t) => [t.n, t.amount]));
     const before = errors.length;
-    const groups = reconcilePartition(`day ${sub.day}`, byN, sub.groups, day.total, errors);
+    const groups = reconcilePartition(
+      `day ${sub.day}`,
+      byN,
+      sub.groups,
+      day.total,
+      errors,
+      undefined,
+      splitTagsOf(day.txns),
+    );
     verifyFigures(
       `day ${sub.day}`,
       sub.summary,
-      [...groups.map((g) => g.amount), ...day.txns.map((t) => t.amount), day.total],
+      [...groups.map((g) => g.amount), ...day.txns.map((t) => t.amount), ...wholeAmountsOf(day.txns), day.total],
       errors,
     );
     if (errors.length > before) continue;
@@ -813,7 +975,12 @@ export function reconcileSubmission(
     const oneLiner = checkedProse(
       `${item.name} one-liner`,
       sub.one_liner,
-      [...groups.map((g) => g.amount), ...item.txns.map((t) => t.amount), round2(item.total)],
+      [
+        ...groups.map((g) => g.amount),
+        ...item.txns.map((t) => t.amount),
+        ...wholeAmountsOf(item.txns),
+        round2(item.total),
+      ],
       warnings,
     );
     breakdowns.push({
@@ -829,8 +996,19 @@ export function reconcileSubmission(
 
   let slices: ReconciledGroup[] = [];
   if (submission.slices.length > 0) {
-    const allByN = new Map(payload.items.flatMap((it) => it.txns.map((t) => [t.n, t.amount] as const)));
-    slices = reconcilePartition("slices", allByN, submission.slices, payload.totals.spent, errors, idByOrdinal);
+    const allTxns = payload.items.flatMap((it) => it.txns);
+    const allByN = new Map(allTxns.map((t) => [t.n, t.amount] as const));
+    const wholeByN = new Map(allTxns.flatMap((t) => (t.of === undefined ? [] : [[t.n, t.of] as const])));
+    const splitTags = splitTagsOf(allTxns);
+    slices = reconcilePartition(
+      "slices",
+      allByN,
+      submission.slices,
+      payload.totals.spent,
+      errors,
+      idByOrdinal,
+      splitTags,
+    );
     const submittedByLabel = new Map(submission.slices.map((sl) => [sl.label, sl]));
     slices = slices.map((sl) => {
       const sub = submittedByLabel.get(sl.label);
@@ -843,12 +1021,14 @@ export function reconcileSubmission(
         allByN,
         errors,
         idByOrdinal,
+        splitTags,
       );
-      // The line may name a part, a single charge, or the slice's own total.
-      // Nothing else, because nothing else was computed.
+      // The line may name a part, a single charge, the whole of a split
+      // transaction it holds a share of, or the slice's own total. Nothing
+      // else, because nothing else was computed.
       const allowed = [
         ...parts.map((p) => p.amount),
-        ...sub.ordinals.map((o) => allByN.get(o)).filter((a): a is number => a !== undefined),
+        ...sub.ordinals.flatMap((o) => [allByN.get(o), wholeByN.get(o)]).filter((a): a is number => a !== undefined),
         sl.amount,
       ];
       return {

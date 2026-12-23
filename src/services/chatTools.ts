@@ -1,8 +1,8 @@
 import { UNCATEGORIZED, type Ledger, type LedgerTxn } from "./spendLedger.js";
 import type { Cadence } from "./proposalMath.js";
 import {
-  attributeTo,
   buildBudgetIndex,
+  chargesFor,
   countOrders,
   monthlyCeiling,
   standingForMonth,
@@ -149,25 +149,70 @@ function resolveGroup(ledger: Ledger, wanted: string): Set<string> {
  *  transfer has no net). Filters, sorting and output all use this. */
 const shownAmount = (t: LedgerTxn) => (t.status === "counted" ? t.net : t.amount);
 
-export function matcher(ledger: Ledger, filter: TxnFilter): (t: LedgerTxn) => boolean {
+/** One line of a result: a whole transaction, or the shares of a split one that
+ *  the category filter or a by-category grouping selects. Every total, sort and
+ *  amount bound reads `amount`, never the transaction's own net. */
+export interface Row {
+  t: LedgerTxn;
+  amount: number;
+  category: string;
+  category_slug: string;
+  labels: string[];
+  /** Less than the whole transaction. */
+  partial: boolean;
+  estimated: boolean;
+}
+
+const sumAmounts = (xs: { amount: number }[]) => xs.reduce((s, x) => s + Math.round(x.amount * 100), 0) / 100;
+
+/** The rows a transaction contributes: none when it does not match. A category
+ *  filter keeps only the shares in that category; `perCategory` gives one row
+ *  per share instead of one per transaction. */
+export function rowSelector(ledger: Ledger, filter: TxnFilter, perCategory = false): (t: LedgerTxn) => Row[] {
   const cats = filter.category ? resolveCategory(ledger, filter.category) : null;
   const groups = filter.group ? resolveGroup(ledger, filter.group) : null;
   const words = norm(filter.text).split(/\s+/).filter(Boolean);
   const account = norm(filter.account);
   return (t) => {
-    if (cats && !cats.has(t.category_slug)) return false;
-    if (groups && !(t.group_id && groups.has(t.group_id))) return false;
-    if (account && !norm(t.account).includes(account)) return false;
-    const amount = shownAmount(t);
-    if (filter.min_amount !== undefined && amount < filter.min_amount) return false;
-    if (filter.max_amount !== undefined && amount > filter.max_amount) return false;
+    if (groups && !(t.group_id && groups.has(t.group_id))) return [];
+    if (account && !norm(t.account).includes(account)) return [];
     if (words.length) {
       const hay = [t.merchant, t.note, t.service, t.subscription, t.lending?.counterparty].map(norm).join(" ");
-      if (!words.every((w) => hay.includes(w))) return false;
+      if (!words.every((w) => hay.includes(w))) return [];
     }
-    return true;
+    const shares = cats ? t.shares.filter((s) => cats.has(s.category_slug)) : t.shares;
+    if (shares.length === 0) return [];
+    const partial = shares.length < t.shares.length;
+    const rows: Row[] = perCategory
+      ? shares.map((s) => ({
+          t,
+          amount: s.amount,
+          category: s.category,
+          category_slug: s.category_slug,
+          labels: s.labels,
+          partial: t.shares.length > 1,
+          estimated: s.estimated,
+        }))
+      : [
+          {
+            t,
+            amount: partial ? sumAmounts(shares) : shownAmount(t),
+            category: cats ? shares[0].category : t.category,
+            category_slug: cats ? shares[0].category_slug : t.category_slug,
+            labels: partial ? shares.flatMap((s) => s.labels) : [],
+            partial,
+            estimated: partial && shares.some((s) => s.estimated),
+          },
+        ];
+    return rows.filter(
+      (r) =>
+        (filter.min_amount === undefined || r.amount >= filter.min_amount) &&
+        (filter.max_amount === undefined || r.amount <= filter.max_amount),
+    );
   };
 }
+
+const txnsOf = (rows: Row[]) => [...new Map(rows.map((r) => [r.t.id, r.t])).values()];
 
 const inPeriod = (p: Period) => (t: LedgerTxn) => t.day >= p.from && t.day <= p.to;
 const countedAs = (kind: KindFilter) => (t: LedgerTxn) =>
@@ -224,13 +269,14 @@ interface Bucket {
   key: string;
   labels: Map<string, number>;
   total: number;
-  txns: LedgerTxn[];
+  rows: Row[];
 }
 
-function bucketKey(t: LedgerTxn, by: GroupBy): { key: string; label: string } {
+function bucketKey(row: Row, by: GroupBy): { key: string; label: string } {
+  const t = row.t;
   switch (by) {
     case "category":
-      return { key: t.category_slug, label: t.category };
+      return { key: row.category_slug, label: row.category };
     case "group":
       return t.group_id ? { key: t.group_id, label: t.group! } : { key: "", label: "(not in a group)" };
     case "merchant": {
@@ -252,14 +298,14 @@ function bucketKey(t: LedgerTxn, by: GroupBy): { key: string; label: string } {
   }
 }
 
-function bucketize(txns: LedgerTxn[], by: GroupBy): Map<string, Bucket> {
+function bucketize(rows: Row[], by: GroupBy): Map<string, Bucket> {
   const out = new Map<string, Bucket>();
-  for (const t of txns) {
-    const { key, label } = bucketKey(t, by);
-    const b: Bucket = out.get(key) ?? { key, labels: new Map(), total: 0, txns: [] };
+  for (const row of rows) {
+    const { key, label } = bucketKey(row, by);
+    const b: Bucket = out.get(key) ?? { key, labels: new Map(), total: 0, rows: [] };
     b.labels.set(label, (b.labels.get(label) ?? 0) + 1);
-    b.total = round2(b.total + t.net);
-    b.txns.push(t);
+    b.total = round2(b.total + row.amount);
+    b.rows.push(row);
     out.set(key, b);
   }
   return out;
@@ -293,11 +339,12 @@ export function spendSummary(ledger: Ledger, args: SpendSummaryArgs) {
     throw new ToolInputError(`group_by="week" is limited to about ten years. Use month for longer ranges.`);
   }
 
-  const matches = matcher(ledger, filter);
-  const select = (p: Period) => ledger.txns.filter((t) => inPeriod(p)(t) && matches(t));
+  const rowsOf = rowSelector(ledger, filter, group_by === "category");
+  const select = (p: Period) => ledger.txns.filter(inPeriod(p)).flatMap(rowsOf);
+  const counts = (r: Row) => countedAs(kind)(r.t);
   const inRange = select(period);
-  const current = inRange.filter(countedAs(kind));
-  const gross = round2(current.reduce((s, t) => s + t.net, 0));
+  const current = inRange.filter(counts);
+  const gross = round2(current.reduce((s, r) => s + r.amount, 0));
   const netsCashback = kind === "expense" && unfiltered(filter);
   const cashback = netsCashback ? cashbackIn(ledger, period) : 0;
   const total = afterCashback(gross, cashback);
@@ -315,12 +362,12 @@ export function spendSummary(ledger: Ledger, args: SpendSummaryArgs) {
     for (const k of keys) {
       if (!buckets.has(k)) {
         const label = group_by === "month" ? k : `week of ${k}`;
-        buckets.set(k, { key: k, labels: new Map([[label, 1]]), total: 0, txns: [] });
+        buckets.set(k, { key: k, labels: new Map([[label, 1]]), total: 0, rows: [] });
       }
     }
   }
 
-  const prevBuckets = compare ? bucketize(select(compare).filter(countedAs(kind)), group_by) : null;
+  const prevBuckets = compare ? bucketize(select(compare).filter(counts), group_by) : null;
   const prevTotal = prevBuckets
     ? afterCashback(
         [...prevBuckets.values()].reduce((s, b) => s + b.total, 0),
@@ -338,8 +385,8 @@ export function spendSummary(ledger: Ledger, args: SpendSummaryArgs) {
       label: b ? topLabel(b) : topLabel(p!),
       total: amount,
       ...(rowCashback ? { cashback: rowCashback } : {}),
-      count: b?.txns.length ?? 0,
-      orders: b ? countOrders(b.txns) : 0,
+      count: b ? txnsOf(b.rows).length : 0,
+      orders: b ? countOrders(txnsOf(b.rows)) : 0,
       share_pct: pct(amount, group_by === "month" ? total : gross),
     };
     if (prevBuckets) {
@@ -366,8 +413,8 @@ export function spendSummary(ledger: Ledger, args: SpendSummaryArgs) {
     group_by,
     total,
     ...(cashback ? { before_cashback: gross, cashback } : {}),
-    count: current.length,
-    orders: countOrders(current),
+    count: txnsOf(current).length,
+    orders: countOrders(txnsOf(current)),
     ...(compare
       ? {
           compare_period: compare,
@@ -378,7 +425,7 @@ export function spendSummary(ledger: Ledger, args: SpendSummaryArgs) {
       : {}),
     rows: rows.map((r) => r.row),
     ...(folded ? { more_rows_folded: folded } : {}),
-    not_included: notIncluded(inRange),
+    not_included: notIncluded(txnsOf(inRange)),
   };
 }
 
@@ -395,6 +442,14 @@ export function txnOut(t: LedgerTxn) {
     kind: t.kind,
     category: t.category,
   };
+  if (t.shares.length > 1) {
+    out.parts = t.shares.map((s) => ({
+      label: s.labels.join(" + "),
+      category: s.category,
+      amount: s.amount,
+      ...(s.estimated ? { estimated: true } : {}),
+    }));
+  }
   if (t.status !== "counted") out.status = t.status;
   if (t.refunded) out.refunded = t.refunded;
   if (t.refunded && t.status === "counted") out.gross = t.amount;
@@ -408,6 +463,19 @@ export function txnOut(t: LedgerTxn) {
   return out;
 }
 
+/** A row narrowed by a category filter shows its share, with the whole beside it. */
+function rowOut(row: Row) {
+  const out = txnOut(row.t);
+  if (!row.partial) return out;
+  delete out.parts;
+  out.amount = row.amount;
+  out.of = shownAmount(row.t);
+  out.category = row.category;
+  out.part = row.labels.join(" + ");
+  if (row.estimated) out.estimated = true;
+  return out;
+}
+
 export interface SearchArgs {
   period: Period;
   filter: TxnFilter;
@@ -418,32 +486,32 @@ export interface SearchArgs {
 }
 
 export function searchTransactions(ledger: Ledger, args: SearchArgs) {
-  const matches = matcher(ledger, args.filter);
+  const rowsOf = rowSelector(ledger, args.filter);
   const kindOk = (t: LedgerTxn) => args.kind === "all" || t.kind === args.kind;
-  const all = ledger.txns.filter((t) => inPeriod(args.period)(t) && matches(t) && kindOk(t));
-  const shown = args.include_uncounted ? all : all.filter((t) => t.status === "counted");
+  const all = ledger.txns.filter((t) => inPeriod(args.period)(t) && kindOk(t)).flatMap(rowsOf);
+  const shown = args.include_uncounted ? all : all.filter((r) => r.t.status === "counted");
 
-  const cmp: Record<SortOrder, (a: LedgerTxn, b: LedgerTxn) => number> = {
-    date_desc: (a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0),
-    date_asc: (a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0),
-    amount_desc: (a, b) => shownAmount(b) - shownAmount(a),
-    amount_asc: (a, b) => shownAmount(a) - shownAmount(b),
+  const cmp: Record<SortOrder, (a: Row, b: Row) => number> = {
+    date_desc: (a, b) => (a.t.day < b.t.day ? 1 : a.t.day > b.t.day ? -1 : 0),
+    date_asc: (a, b) => (a.t.day < b.t.day ? -1 : a.t.day > b.t.day ? 1 : 0),
+    amount_desc: (a, b) => b.amount - a.amount,
+    amount_asc: (a, b) => a.amount - b.amount,
   };
   const sorted = [...shown].sort(cmp[args.sort]);
-  const counted = all.filter((t) => t.status === "counted");
+  const counted = all.filter((r) => r.t.status === "counted");
   const cashback = args.kind !== "income" && unfiltered(args.filter) ? cashbackIn(ledger, args.period) : 0;
-  const grossSpent = counted.filter((t) => t.kind === "expense").reduce((s, t) => s + t.net, 0);
+  const grossSpent = counted.filter((r) => r.t.kind === "expense").reduce((s, r) => s + r.amount, 0);
 
   return {
     period: args.period,
     matched: shown.length,
     spent_total: afterCashback(grossSpent, cashback),
     ...(cashback ? { cashback } : {}),
-    income_total: round2(counted.filter((t) => t.kind === "income").reduce((s, t) => s + t.net, 0)),
+    income_total: round2(counted.filter((r) => r.t.kind === "income").reduce((s, r) => s + r.amount, 0)),
     returned: Math.min(sorted.length, args.limit),
     ...(sorted.length > args.limit ? { truncated: true } : {}),
-    ...(args.include_uncounted ? {} : { not_included: notIncluded(all) }),
-    transactions: sorted.slice(0, args.limit).map(txnOut),
+    ...(args.include_uncounted ? {} : { not_included: notIncluded(all.map((r) => r.t)) }),
+    transactions: sorted.slice(0, args.limit).map(rowOut),
   };
 }
 
@@ -463,7 +531,7 @@ export interface StoredMonthSummary {
   highlights: string[] | null;
   spend_slices: StoredGroup[] | null;
   category_breakdowns:
-    | { name: string; total: number; one_liner: string | null; groups: StoredGroup[] }[]
+    | { category?: string | null; name: string; total: number; one_liner: string | null; groups: StoredGroup[] }[]
     | null;
   generated_at: string | null;
 }
@@ -522,9 +590,24 @@ export function monthReview(
     expanded = {
       label: hit.label,
       amount: hit.amount,
-      transactions: hit.txn_ids!.map((id) => ledger.byId.get(id)).filter((t): t is LedgerTxn => !!t).map(txnOut),
+      transactions: [...new Set(hit.txn_ids!)]
+        .map((id) => ledger.byId.get(id))
+        .filter((t): t is LedgerTxn => !!t)
+        .map(txnOut),
     };
   }
+
+  // Keyed the way a stored breakdown is: `group:<id>` for a group, which takes
+  // its transactions whole, else the category slug of each share.
+  const liveByKey = new Map<string, number>();
+  for (const t of monthTxns) {
+    if (t.kind !== "expense") continue;
+    const add = (key: string, amount: number) => liveByKey.set(key, (liveByKey.get(key) ?? 0) + Math.round(amount * 100));
+    if (t.group_id) add(`group:${t.group_id}`, t.net);
+    else for (const s of t.shares) add(s.category_slug, s.amount);
+  }
+  const isStale = (b: { category?: string | null; total: number }) =>
+    b.category != null && Math.abs((liveByKey.get(b.category) ?? 0) - Math.round(b.total * 100)) >= 1;
 
   return {
     month,
@@ -535,6 +618,7 @@ export function monthReview(
     categories: (stored.category_breakdowns ?? []).map((b) => ({
       name: b.name,
       total: b.total,
+      ...(isStale(b) ? { stale: true } : {}),
       ...(b.one_liner ? { one_liner: b.one_liner } : {}),
       groups: (b.groups ?? []).map(groupOut),
     })),
@@ -545,6 +629,12 @@ export function monthReview(
 
 // ── budget_status ─────────────────────────────────────────────────────────────
 
+interface WeekEntry {
+  t: LedgerTxn;
+  amount: number;
+  order: boolean;
+}
+
 /** Mirrors MT-Wallet useBudgetStandings: counted debits only, one-offs the user
  *  marked are reported but not charged, and every history month feeds carry. */
 export function budgetStatus(ledger: Ledger, budgets: BudgetDef[], month: string, today: string) {
@@ -553,7 +643,7 @@ export function budgetStatus(ledger: Ledger, budgets: BudgetDef[], month: string
   }
   const index = buildBudgetIndex(budgets);
   const byBudgetMonth = new Map<string, Map<string, number>>();
-  const byBudgetWeek = new Map<string, Map<string, LedgerTxn[]>>();
+  const byBudgetWeek = new Map<string, Map<string, WeekEntry[]>>();
   let excluded = 0;
   let unbudgeted = 0;
 
@@ -571,22 +661,24 @@ export function budgetStatus(ledger: Ledger, budgets: BudgetDef[], month: string
       if (t.month === month) excluded = round2(excluded + t.net);
       continue;
     }
-    const id = attributeTo(t, index);
-    if (!id) {
-      if (t.month === month) unbudgeted = round2(unbudgeted + t.net);
-      continue;
-    }
-    const months = byBudgetMonth.get(id) ?? new Map<string, number>();
-    months.set(t.month, round2((months.get(t.month) ?? 0) + t.net));
-    byBudgetMonth.set(id, months);
-
     const w = weekStart(t.day);
-    if (!reportedWeeks.has(w)) continue;
-    let weeks = byBudgetWeek.get(id);
-    if (!weeks) byBudgetWeek.set(id, (weeks = new Map()));
-    let bucket = weeks.get(w);
-    if (!bucket) weeks.set(w, (bucket = []));
-    bucket.push(t);
+    for (const charge of chargesFor(t, index)) {
+      const id = charge.budgetId;
+      if (!id) {
+        if (t.month === month) unbudgeted = round2(unbudgeted + charge.amount);
+        continue;
+      }
+      const months = byBudgetMonth.get(id) ?? new Map<string, number>();
+      months.set(t.month, round2((months.get(t.month) ?? 0) + charge.amount));
+      byBudgetMonth.set(id, months);
+
+      if (!reportedWeeks.has(w)) continue;
+      let weeks = byBudgetWeek.get(id);
+      if (!weeks) byBudgetWeek.set(id, (weeks = new Map()));
+      let bucket = weeks.get(w);
+      if (!bucket) weeks.set(w, (bucket = []));
+      bucket.push({ t, amount: charge.amount, order: charge.countsAsOrder });
+    }
   }
 
   const catName = new Map(ledger.categories.map((c) => [c.id, c.name]));
@@ -596,7 +688,8 @@ export function budgetStatus(ledger: Ledger, budgets: BudgetDef[], month: string
     const months = byBudgetMonth.get(b.id);
     const s = standingForMonth(b, month, (mm) => months?.get(mm) ?? 0);
     const weekMap = byBudgetWeek.get(b.id);
-    const sum = (ts: LedgerTxn[]) => round2(ts.reduce((acc, t) => acc + t.net, 0));
+    const sum = (es: WeekEntry[]) => round2(es.reduce((acc, e) => acc + e.amount, 0));
+    const orders = (es: WeekEntry[]) => countOrders(es.filter((e) => e.order).map((e) => e.t));
     const current = weekMap?.get(thisWeek) ?? [];
     return {
       name: b.name,
@@ -617,14 +710,14 @@ export function budgetStatus(ledger: Ledger, budgets: BudgetDef[], month: string
             this_week: {
               start: thisWeek,
               spent: sum(current),
-              orders: countOrders(current),
+              orders: orders(current),
               ...(b.weeklyAmount ? { target_used_pct: pct(sum(current), b.weeklyAmount) } : {}),
             },
           }
         : {}),
       weeks: weekStarts.map((w) => {
         const ts = weekMap?.get(w) ?? [];
-        return { start: w, spent: sum(ts), orders: countOrders(ts) };
+        return { start: w, spent: sum(ts), orders: orders(ts) };
       }),
     };
   });
@@ -782,7 +875,10 @@ export function overview(ledger: Ledger, today: string, reviewedMonths: string[]
   }
   const reviewed = new Set(reviewedMonths);
   const usedCats = new Map<string, number>();
-  for (const t of counted) if (t.kind === "expense") usedCats.set(t.category, (usedCats.get(t.category) ?? 0) + 1);
+  for (const t of counted) {
+    if (t.kind !== "expense") continue;
+    for (const s of t.shares) usedCats.set(s.category, (usedCats.get(s.category) ?? 0) + 1);
+  }
   const groupSpend = new Map<string, number>();
   for (const t of counted) if (t.group_id && t.kind === "expense") groupSpend.set(t.group_id, round2((groupSpend.get(t.group_id) ?? 0) + t.net));
 

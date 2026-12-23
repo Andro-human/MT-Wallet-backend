@@ -16,6 +16,8 @@ export type PendingTxn = {
   direction: string | null;
   category: string;
   reason: PendingReason;
+  /** Divided into parts, each with its own category. */
+  split: boolean;
 };
 
 export type ExistingEnrichment = {
@@ -68,8 +70,12 @@ export function isPending(
   return pendingReason(note, existing, relabelBefore) !== null;
 }
 
-/** A category suggestion is only wanted where something actually changed. */
-export const maySuggestCategory = (reason: PendingReason) => reason !== "backfill";
+/** A category suggestion is only wanted where something actually changed, and
+ *  never for a split transaction: its category comes from its parts. */
+export const maySuggestCategory = (reason: PendingReason, split = false) => reason !== "backfill" && !split;
+
+export const isSplit = (direction: string | null | undefined, partCount: number) =>
+  partCount >= 2 && direction !== "credit";
 
 /**
  * Noted transactions that need enrichment: no txn_enrichment row yet, the note
@@ -83,7 +89,7 @@ export async function selectPendingEnrichment(
   const { data, error } = await supabase
     .from("transactions")
     .select(
-      "id, user_id, notes, merchant, amount, direction, transacted_at, categories(slug), txn_enrichment(note_hash, model, enriched_at)",
+      "id, user_id, notes, merchant, amount, direction, transacted_at, categories(slug), txn_enrichment(note_hash, model, enriched_at), transaction_parts(position)",
     )
     .not("notes", "is", null)
     .neq("notes", "")
@@ -98,15 +104,18 @@ export async function selectPendingEnrichment(
     const existing = (t.txn_enrichment as unknown as ExistingEnrichment) ?? null;
     const reason = pendingReason(note, existing, relabelBefore);
     if (!reason) continue;
+    const direction = (t as { direction?: string | null }).direction ?? null;
+    const parts = (t as { transaction_parts?: unknown[] | null }).transaction_parts ?? [];
     rows.push({
       id: t.id,
       user_id: t.user_id,
       notes: note,
       merchant: t.merchant,
       amount: Number(t.amount),
-      direction: (t as { direction?: string | null }).direction ?? null,
+      direction,
       category: (t.categories as unknown as { slug: string } | null)?.slug ?? "other",
       reason,
+      split: isSplit(direction, parts.length),
     });
     if (rows.length >= limit) break;
   }

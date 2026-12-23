@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isPending, noteHash, pendingReason, maySuggestCategory } from "./enrichmentPending.js";
+import { isPending, isSplit, noteHash, pendingReason, maySuggestCategory } from "./enrichmentPending.js";
 
 const NOTE = "zomato, biryani for two";
 const fresh = (over?: Partial<{ note_hash: string; model: string; enriched_at: string }>) => ({
@@ -79,6 +79,16 @@ test("a row re-offered only by the cutoff is backfill, and its category is settl
   const stored = { note_hash: noteHash("dinner"), model: "gemini", enriched_at: "2026-01-01T00:00:00Z" };
   assert.equal(pendingReason("dinner", stored, "2026-08-01T00:00:00Z"), "backfill");
   assert.equal(maySuggestCategory("backfill"), false);
+});
+
+test("a split transaction is never given a category, since its parts hold them", () => {
+  assert.equal(maySuggestCategory("new", true), false);
+  assert.equal(maySuggestCategory("note_changed", true), false);
+  assert.equal(isSplit("debit", 2), true);
+  assert.equal(isSplit(null, 3), true);
+  assert.equal(isSplit("debit", 1), false);
+  assert.equal(isSplit("debit", 0), false);
+  assert.equal(isSplit("credit", 2), false);
 });
 
 test("an unchanged row with no cutoff is not offered at all", () => {
