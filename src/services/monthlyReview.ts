@@ -462,7 +462,7 @@ export function assembleReviewPayload(inputs: ReviewInputs): BuiltPayload {
           amount: share.amount,
           note: tag ? labels : (t.notes ?? null),
           fingerprintKey: tag
-            ? `${t.id}/${categoryKey}:${share.amount}:${merchant ?? ""}:${combine ?? ""}:${labels}`
+            ? `${t.id}/${categoryKey}:${share.amount}/${net}${share.estimated ? "~" : ""}:${merchant ?? ""}:${combine ?? ""}:${labels}`
             : wholeKey,
           tags: tag ? { s: tag, of: net, ...(share.estimated ? { est: true as const } : {}) } : {},
         });
@@ -485,18 +485,11 @@ export function assembleReviewPayload(inputs: ReviewInputs): BuiltPayload {
       };
       n += 1;
       idByOrdinal.set(n, t.id);
-      const row: PayloadTxn = {
-        n,
-        d: dayKey,
-        merchant,
-        note: line.note,
-        amount: line.amount,
-        ...(combine ? { c: combine } : {}),
-        ...line.tags,
-      };
+      const base = { n, d: dayKey, merchant, note: line.note, amount: line.amount };
+      const combined = combine ? { c: combine } : {};
       // A refund belongs to the whole transaction, so no single share carries it.
       const refunded = !line.tags.s && refundTotals[t.id] ? { refunded: round2(refundTotals[t.id]) } : {};
-      item.txns.push({ ...row, ...refunded });
+      item.txns.push({ ...base, ...refunded, ...combined, ...line.tags });
       item.total = round2(item.total + line.amount);
       itemsByKey.set(line.key, item);
 
@@ -504,7 +497,7 @@ export function assembleReviewPayload(inputs: ReviewInputs): BuiltPayload {
       keys.push(line.fingerprintKey);
       itemKeys.set(line.key, keys);
 
-      day.txns.push(row);
+      day.txns.push({ ...base, ...combined, ...line.tags });
     }
   }
 
@@ -624,6 +617,9 @@ interface ReconciledGroup {
    *  server resolves them from the ordinals it was given, so a stored line can
    *  always be opened back up into the rows that produced it. */
   txn_ids?: string[];
+  /** For a split transaction: the category slugs of the shares this figure
+   *  holds, which may not be all of them. Whole transactions are not listed. */
+  txn_shares?: Record<string, string[]>;
   /** Slices only. Present but null means "checked, nothing to say"; absent means
    *  the row predates slice one-liners, which is what marks a month stale. */
   one_liner?: string | null;
@@ -640,12 +636,23 @@ function pushError(errors: string[], msg: string) {
   else if (errors.length === MAX_ERRORS) errors.push("(further errors truncated)");
 }
 
-/** Ordinal to split tag, for the rows that are one share of a split
- *  transaction. Two ordinals with the same tag are one transaction. */
-export type SplitTags = Map<number, string>;
+/** The rows that are one share of a split transaction, by ordinal. Two
+ *  ordinals with the same tag are one transaction. `slug` is the category the
+ *  share sits under, where the caller knows it. */
+export type SplitRows = Map<number, { tag: string; slug: string | null }>;
 
-const splitTagsOf = (txns: PayloadTxn[]): SplitTags =>
-  new Map(txns.flatMap((t) => (t.s ? [[t.n, t.s] as const] : [])));
+const splitRowsOf = (txns: PayloadTxn[], slug: string | null = null): SplitRows =>
+  new Map(txns.flatMap((t) => (t.s ? [[t.n, { tag: t.s, slug }] as const] : [])));
+
+function sharesHeld(ordinals: number[], idByOrdinal?: Map<number, string>, split?: SplitRows) {
+  const held = new Map<string, string[]>();
+  for (const o of ordinals) {
+    const id = idByOrdinal?.get(o);
+    const slug = split?.get(o)?.slug;
+    if (id && slug) held.set(id, [...(held.get(id) ?? []), slug]);
+  }
+  return held.size > 0 ? { txn_shares: Object.fromEntries(held) } : {};
+}
 
 const wholeAmountsOf = (txns: PayloadTxn[]): number[] =>
   txns.flatMap((t) => (t.of === undefined ? [] : [t.of]));
@@ -657,7 +664,7 @@ export function reconcilePartition(
   expectedTotal: number,
   errors: string[],
   idByOrdinal?: Map<number, string>,
-  splitTags?: SplitTags,
+  split?: SplitRows,
 ): ReconciledGroup[] {
   const seen = new Set<number>();
   const out: ReconciledGroup[] = [];
@@ -665,6 +672,7 @@ export function reconcilePartition(
     let sum = 0;
     const counted = new Set<number | string>();
     const ids = new Set<string>();
+    const taken: number[] = [];
     for (const o of g.ordinals) {
       if (!txnsByN.has(o)) {
         pushError(errors, `${scope}: ordinal ${o} in "${g.label}" is not in scope`);
@@ -675,8 +683,9 @@ export function reconcilePartition(
         continue;
       }
       seen.add(o);
+      taken.push(o);
       sum = round2(sum + txnsByN.get(o)!);
-      counted.add(splitTags?.get(o) ?? o);
+      counted.add(split?.get(o)?.tag ?? o);
       const id = idByOrdinal?.get(o);
       if (id) ids.add(id);
     }
@@ -686,6 +695,7 @@ export function reconcilePartition(
         amount: round2(sum),
         count: counted.size,
         ...(idByOrdinal && { txn_ids: [...ids] }),
+        ...sharesHeld(taken, idByOrdinal, split),
         ...(g.one_liner !== undefined && { one_liner: g.one_liner }),
       });
     }
@@ -745,12 +755,12 @@ export function reconcileParts(
   amountByN: Map<number, number>,
   errors: string[],
   idByOrdinal?: Map<number, string>,
-  splitTags?: SplitTags,
+  split?: SplitRows,
 ): ReconciledGroup[] {
   const mine = new Set(sliceOrdinals);
   const claimed = new Set<number>();
   const out: ReconciledGroup[] = [];
-  const txnsIn = (ordinals: number[]) => new Set(ordinals.map((o) => splitTags?.get(o) ?? o)).size;
+  const txnsIn = (ordinals: number[]) => new Set(ordinals.map((o) => split?.get(o)?.tag ?? o)).size;
   const idsOf = (ordinals: number[]) => [
     ...new Set(ordinals.map((o) => idByOrdinal?.get(o)).filter((v): v is string => !!v)),
   ];
@@ -777,6 +787,7 @@ export function reconcileParts(
         amount: round2(sum),
         count: txnsIn(taken),
         ...(idByOrdinal && { txn_ids: idsOf(taken) }),
+        ...sharesHeld(taken, idByOrdinal, split),
       });
     }
   }
@@ -789,6 +800,7 @@ export function reconcileParts(
       amount,
       count: txnsIn(rest),
       ...(idByOrdinal && { txn_ids: idsOf(rest) }),
+      ...sharesHeld(rest, idByOrdinal, split),
     });
   }
 
@@ -864,7 +876,7 @@ export function reconcileDays(
       day.total,
       errors,
       undefined,
-      splitTagsOf(day.txns),
+      splitRowsOf(day.txns),
     );
     verifyFigures(
       `day ${sub.day}`,
@@ -971,7 +983,15 @@ export function reconcileSubmission(
       continue;
     }
     const byN = new Map(item.txns.map((t) => [t.n, t.amount]));
-    const groups = reconcilePartition(item.name, byN, sub.groups, item.total, errors, idByOrdinal);
+    const groups = reconcilePartition(
+      item.name,
+      byN,
+      sub.groups,
+      item.total,
+      errors,
+      idByOrdinal,
+      splitRowsOf(item.txns, item.slug),
+    );
     const oneLiner = checkedProse(
       `${item.name} one-liner`,
       sub.one_liner,
@@ -999,7 +1019,7 @@ export function reconcileSubmission(
     const allTxns = payload.items.flatMap((it) => it.txns);
     const allByN = new Map(allTxns.map((t) => [t.n, t.amount] as const));
     const wholeByN = new Map(allTxns.flatMap((t) => (t.of === undefined ? [] : [[t.n, t.of] as const])));
-    const splitTags = splitTagsOf(allTxns);
+    const split: SplitRows = new Map(payload.items.flatMap((it) => [...splitRowsOf(it.txns, it.slug)]));
     slices = reconcilePartition(
       "slices",
       allByN,
@@ -1007,7 +1027,7 @@ export function reconcileSubmission(
       payload.totals.spent,
       errors,
       idByOrdinal,
-      splitTags,
+      split,
     );
     const submittedByLabel = new Map(submission.slices.map((sl) => [sl.label, sl]));
     slices = slices.map((sl) => {
@@ -1021,7 +1041,7 @@ export function reconcileSubmission(
         allByN,
         errors,
         idByOrdinal,
-        splitTags,
+        split,
       );
       // The line may name a part, a single charge, the whole of a split
       // transaction it holds a share of, or the slice's own total. Nothing

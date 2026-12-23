@@ -22,7 +22,22 @@ const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
 test("a month with no split transactions builds the payload it always has", () => {
   const { payload, idByOrdinal } = assembleReviewPayload(PINNED_INPUTS);
   assert.deepEqual(plain(payload), pinned.payload);
+  assert.equal(JSON.stringify(payload), JSON.stringify(pinned.payload));
   assert.deepEqual([...idByOrdinal], pinned.idByOrdinal);
+});
+
+test("a refunded leg of a combined purchase keeps its fields in the order they were always sent", () => {
+  const { payload } = assembleReviewPayload({
+    ...PINNED_INPUTS,
+    refundLinks: [
+      ...PINNED_INPUTS.refundLinks,
+      { original_transaction_id: "t-pay-1", refund_transaction_id: "t-refund-credit", linked_amount: 10 },
+    ],
+  });
+  const leg = payload.items.flatMap((i) => i.txns).find((t) => t.refunded === 10)!;
+  assert.deepEqual(Object.keys(leg), ["n", "d", "merchant", "note", "amount", "refunded", "c"]);
+  const inDay = payload.days.flatMap((d) => d.txns).find((t) => t.n === leg.n)!;
+  assert.deepEqual(Object.keys(inDay), ["n", "d", "merchant", "note", "amount", "c"]);
 });
 
 const ORDER_PARTS: ReviewPart[] = [
@@ -99,6 +114,26 @@ test("a share's own amount, label and category are what reopen its item", () => 
   assert.equal(item(moved, "cat:cat-grocery").fingerprint, fingerprints(base)[0]);
   assert.equal(item(moved, "cat:cat-food").fingerprint, item(unsplit, "cat:cat-food").fingerprint);
   assert.deepEqual(item(moved, "cat:cat-home").txns.map((t) => [t.amount, t.note]), [[60, "chips"]]);
+});
+
+test("the whole amount and the estimate mark reopen a share's item, since a line may quote either", () => {
+  const groceries = (payload: ReviewPayload) => item(payload, "cat:cat-grocery");
+  const base = groceries(build(ORDER_PARTS).payload);
+
+  const bigger = groceries(
+    build(
+      ORDER_PARTS.map((p) => (p.label === "chips" ? { ...p, amount: 120 } : p)),
+      { txnsRaw: PINNED_INPUTS.txnsRaw.map((t) => (t.id === "t-order" ? { ...t, amount: 900 } : t)) },
+    ).payload,
+  );
+  const share = (i: ReturnType<typeof groceries>) => i.txns.find((t) => t.s)!;
+  assert.deepEqual([share(base).amount, share(base).of], [780, 840]);
+  assert.deepEqual([share(bigger).amount, share(bigger).of], [780, 900]);
+  assert.notEqual(bigger.fingerprint, base.fingerprint);
+
+  const guessed = groceries(build(ORDER_PARTS.map((p) => ({ ...p, amount_entered: p.label !== "milk" }))).payload);
+  assert.deepEqual([share(guessed).amount, share(guessed).est], [780, true]);
+  assert.notEqual(guessed.fingerprint, base.fingerprint);
 });
 
 test("parts that leave a single share change nothing about the row", () => {
@@ -194,10 +229,39 @@ test("a month with a split transaction reconciles, ordinal by ordinal", () => {
 
   const home = r.slices.find((s) => s.label === "Home run")!;
   assert.deepEqual([home.amount, home.count, home.txn_ids], [840, 1, ["t-order"]]);
+  assert.deepEqual(home.txn_shares, { "t-order": ["groceries", "food"] });
+  assert.equal("txn_shares" in r.slices.find((s) => s.label === "Rest")!, false);
   const third = r.days.find((d) => d.day === "2026-09-03")!;
   assert.deepEqual([third.groups[0].amount, third.groups[0].count], [1160.5, 2]);
+  assert.equal("txn_shares" in third.groups[0], false);
   const food = r.breakdowns.find((b) => b.category === "food")!;
-  assert.deepEqual(food.groups[0], { label: "All", amount: 380.5, count: 2, txn_ids: ["t-lunch", "t-order"] });
+  assert.deepEqual(food.groups[0], {
+    label: "All",
+    amount: 380.5,
+    count: 2,
+    txn_ids: ["t-lunch", "t-order"],
+    txn_shares: { "t-order": ["food"] },
+  });
+});
+
+test("a slice holding one share of a split transaction records which", () => {
+  const { payload, idByOrdinal } = build(ORDER_PARTS);
+  const submission = submissionFor(payload, {
+    slices: [
+      { label: "Snacks", ordinals: [1, 3] },
+      { label: "Rest", ordinals: [2, 4, 5, 6, 7, 8, 9], parts: [{ label: "Staples", ordinals: [2] }] },
+    ],
+  });
+  const r = reconcileSubmission(payload, submission, [], payload.month, idByOrdinal);
+  assert.deepEqual(r.errors, []);
+  const snacks = r.slices.find((s) => s.label === "Snacks")!;
+  const rest = r.slices.find((s) => s.label === "Rest")!;
+  assert.deepEqual([snacks.amount, snacks.txn_shares], [380.5, { "t-order": ["food"] }]);
+  assert.deepEqual(rest.txn_shares, { "t-order": ["groceries"] });
+  const staples = rest.parts!.find((p) => p.label === "Staples")!;
+  const others = rest.parts!.find((p) => p.label === "Everything else")!;
+  assert.deepEqual([staples.amount, staples.txn_shares], [780, { "t-order": ["groceries"] }]);
+  assert.equal("txn_shares" in others, false);
 });
 
 test("the whole of a split transaction may be named wherever one of its shares sits", () => {
@@ -275,15 +339,15 @@ test("slice parts count a split transaction once and keep its id once", () => {
   assert.equal(r.slices[0].count, 8);
 });
 
-test("reconcilePartition and reconcileParts count by transaction when given split tags", () => {
+test("reconcilePartition and reconcileParts count by transaction when told which rows are shares", () => {
   const amounts = new Map([
     [1, 60],
     [2, 780],
     [3, 100],
   ]);
   const tags = new Map([
-    [1, "s1"],
-    [2, "s1"],
+    [1, { tag: "s1", slug: "food" }],
+    [2, { tag: "s1", slug: "grocery" }],
   ]);
   const ids = new Map([
     [1, "a"],
@@ -292,7 +356,9 @@ test("reconcilePartition and reconcileParts count by transaction when given spli
   ]);
   const errors: string[] = [];
   const together = reconcilePartition("x", amounts, [{ label: "all", ordinals: [1, 2, 3] }], 940, errors, ids, tags);
-  assert.deepEqual(together, [{ label: "all", amount: 940, count: 2, txn_ids: ["a", "b"] }]);
+  assert.deepEqual(together, [
+    { label: "all", amount: 940, count: 2, txn_ids: ["a", "b"], txn_shares: { a: ["food", "grocery"] } },
+  ]);
   const apart = reconcilePartition(
     "x",
     amounts,
@@ -305,14 +371,14 @@ test("reconcilePartition and reconcileParts count by transaction when given spli
     ids,
     tags,
   );
-  assert.deepEqual(apart.map((g) => [g.label, g.count, g.txn_ids]), [
-    ["two", 2, ["a", "b"]],
-    ["one", 1, ["a"]],
+  assert.deepEqual(apart.map((g) => [g.label, g.count, g.txn_ids, g.txn_shares]), [
+    ["two", 2, ["a", "b"], { a: ["grocery"] }],
+    ["one", 1, ["a"], { a: ["food"] }],
   ]);
   const parts = reconcileParts("x", [1, 2, 3], 940, [{ label: "first", ordinals: [3] }], amounts, errors, ids, tags);
   assert.deepEqual(parts, [
     { label: "first", amount: 100, count: 1, txn_ids: ["b"] },
-    { label: "Everything else", amount: 840, count: 1, txn_ids: ["a"] },
+    { label: "Everything else", amount: 840, count: 1, txn_ids: ["a"], txn_shares: { a: ["food", "grocery"] } },
   ]);
   assert.deepEqual(errors, []);
 });

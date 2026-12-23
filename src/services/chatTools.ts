@@ -183,32 +183,33 @@ export function rowSelector(ledger: Ledger, filter: TxnFilter, perCategory = fal
     const shares = cats ? t.shares.filter((s) => cats.has(s.category_slug)) : t.shares;
     if (shares.length === 0) return [];
     const partial = shares.length < t.shares.length;
-    const rows: Row[] = perCategory
-      ? shares.map((s) => ({
-          t,
-          amount: s.amount,
-          category: s.category,
-          category_slug: s.category_slug,
-          labels: s.labels,
-          partial: t.shares.length > 1,
-          estimated: s.estimated,
-        }))
-      : [
-          {
-            t,
-            amount: partial ? sumAmounts(shares) : shownAmount(t),
-            category: cats ? shares[0].category : t.category,
-            category_slug: cats ? shares[0].category_slug : t.category_slug,
-            labels: partial ? shares.flatMap((s) => s.labels) : [],
-            partial,
-            estimated: partial && shares.some((s) => s.estimated),
-          },
-        ];
-    return rows.filter(
-      (r) =>
-        (filter.min_amount === undefined || r.amount >= filter.min_amount) &&
-        (filter.max_amount === undefined || r.amount <= filter.max_amount),
-    );
+    // The bound is on what the filter selects of the transaction, never on one
+    // share of it, so a total is the same under every grouping.
+    const selected = partial ? sumAmounts(shares) : shownAmount(t);
+    if (filter.min_amount !== undefined && selected < filter.min_amount) return [];
+    if (filter.max_amount !== undefined && selected > filter.max_amount) return [];
+    if (perCategory) {
+      return shares.map((s) => ({
+        t,
+        amount: s.amount,
+        category: s.category,
+        category_slug: s.category_slug,
+        labels: s.labels,
+        partial: t.shares.length > 1,
+        estimated: s.estimated,
+      }));
+    }
+    return [
+      {
+        t,
+        amount: selected,
+        category: cats ? shares[0].category : t.category,
+        category_slug: cats ? shares[0].category_slug : t.category_slug,
+        labels: partial ? shares.flatMap((s) => s.labels) : [],
+        partial,
+        estimated: partial && shares.some((s) => s.estimated),
+      },
+    ];
   };
 }
 
@@ -523,7 +524,24 @@ interface StoredGroup {
   count: number;
   one_liner?: string | null;
   txn_ids?: string[];
+  txn_shares?: Record<string, string[]>;
   parts?: StoredGroup[];
+}
+
+/** A transaction as a stored figure counted it: the shares that figure holds
+ *  when it holds only some of a split transaction, else the whole of it. */
+function heldOut(t: LedgerTxn, slugs: string[] | undefined) {
+  const held = slugs ? t.shares.filter((s) => slugs.includes(s.category_slug)) : [];
+  if (held.length === 0 || held.length === t.shares.length) return txnOut(t);
+  return rowOut({
+    t,
+    amount: sumAmounts(held),
+    category: held.map((s) => s.category).join(" + "),
+    category_slug: held[0].category_slug,
+    labels: held.flatMap((s) => s.labels),
+    partial: true,
+    estimated: held.some((s) => s.estimated),
+  });
 }
 
 export interface StoredMonthSummary {
@@ -593,7 +611,7 @@ export function monthReview(
       transactions: [...new Set(hit.txn_ids!)]
         .map((id) => ledger.byId.get(id))
         .filter((t): t is LedgerTxn => !!t)
-        .map(txnOut),
+        .map((t) => heldOut(t, hit.txn_shares?.[t.id])),
     };
   }
 

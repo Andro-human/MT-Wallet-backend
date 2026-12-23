@@ -214,6 +214,24 @@ test("spend_summary: without a category filter a split transaction counts whole 
   ]);
 });
 
+test("spend_summary: an amount bound is on the transaction, so the total is the same under every grouping", () => {
+  const ledger = basket();
+  for (const group_by of ["none", "merchant", "category", "group", "month"] as const) {
+    assert.equal(summary(ledger, { group_by, filter: { min_amount: 500 } }).total, 840, group_by);
+    assert.equal(summary(ledger, { group_by, filter: { max_amount: 100 } }).total, 0, group_by);
+    assert.equal(summary(ledger, { group_by, filter: { category: "food", max_amount: 100 } }).total, 60, group_by);
+    assert.equal(summary(ledger, { group_by, filter: { category: "food", min_amount: 500 } }).total, 0, group_by);
+  }
+  assert.deepEqual(
+    summary(ledger, { group_by: "category", filter: { min_amount: 500 } }).rows.map((r) => [r.label, r.total]),
+    [
+      ["Groceries", 780],
+      ["Food & Dining", 60],
+    ],
+  );
+  assert.equal(search(ledger, { filter: { max_amount: 100 } }).matched, 0);
+});
+
 test("spend_summary: comparing two periods by category uses shares on both sides", () => {
   const ledger = ledgerOf(
     [txn("order", "2026-09-03", 840), txn("before", "2026-08-03", 200)],
@@ -342,6 +360,20 @@ test("budgetMath: charges add up to the transaction, and only the largest counts
   assert.deepEqual(chargesFor(unsplit, index), [{ budgetId: null, amount: 75, countsAsOrder: true }]);
 });
 
+test("budgetMath: an order whose largest share no budget covers counts toward no budget's orders", () => {
+  const index = buildBudgetIndex([budget({})]);
+  const mostlyHome = { shares: [{ category_id: FOOD, amount: 400 }, { category_id: HOME, amount: 440 }] };
+  assert.deepEqual(chargesFor(mostlyHome, index), [
+    { budgetId: "food", amount: 400, countsAsOrder: false },
+    { budgetId: null, amount: 440, countsAsOrder: true },
+  ]);
+  const mostlyFood = { shares: [{ category_id: FOOD, amount: 440 }, { category_id: HOME, amount: 400 }] };
+  assert.deepEqual(chargesFor(mostlyFood, index).map((c) => [c.budgetId, c.countsAsOrder]), [
+    ["food", true],
+    [null, false],
+  ]);
+});
+
 test("budgetMath: two shares under one budget are one charge", () => {
   const index = buildBudgetIndex([GROCERIES_BUDGET]);
   const shares = [{ category_id: GROCERY, amount: 0.1 }, { category_id: HOME, amount: 0.2 }];
@@ -386,4 +418,39 @@ test("get_month_review: expanding a label lists a transaction once however many 
     expanded: { transactions: { merchant: string }[] };
   };
   assert.deepEqual(r.expanded.transactions.map((t) => t.merchant), ["Quickmart"]);
+});
+
+test("get_month_review: expanding a figure that holds one share of a split transaction lists that share", () => {
+  const review = stored({
+    spend_slices: [
+      { label: "Household run", amount: 840, count: 1, txn_ids: ["order"], txn_shares: { order: ["groceries", "food"] } },
+    ],
+    category_breakdowns: [
+      {
+        category: "food",
+        name: "Food & Dining",
+        total: 360,
+        one_liner: null,
+        groups: [{ label: "Meals", amount: 360, count: 2, txn_ids: ["lunch", "order"], txn_shares: { order: ["food"] } }],
+      },
+    ],
+  });
+  type Listed = { merchant: string; amount: number; of?: number; part?: string; category: string; parts?: unknown[] };
+  const expand = (label: string) =>
+    (monthReview(basket(), "2026-09", review, [], label) as unknown as { expanded: { amount: number; transactions: Listed[] } })
+      .expanded;
+
+  const meals = expand("meals");
+  assert.deepEqual(
+    meals.transactions.map((t) => [t.merchant, t.amount, t.of, t.part, t.category]),
+    [
+      ["Cafe", 300, undefined, undefined, "Food & Dining"],
+      ["Quickmart", 60, 840, "chips", "Food & Dining"],
+    ],
+  );
+  assert.equal(meals.transactions.reduce((sum, t) => sum + t.amount, 0), meals.amount);
+  assert.equal("parts" in meals.transactions[1], false);
+
+  const [whole] = expand("household run").transactions;
+  assert.deepEqual([whole.amount, "of" in whole, Array.isArray(whole.parts)], [840, false, true]);
 });
