@@ -1,5 +1,6 @@
 import { supabase } from "./supabase.js";
 import { fetchAll, istDay } from "./monthlyReview.js";
+import { categoryShares, dominantCategoryId, type SplitPart } from "./splitMath.js";
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -15,6 +16,20 @@ export interface Lending {
   counterparty: string;
 }
 
+export interface LedgerShare {
+  category_id: string | null;
+  category: string;
+  category_slug: string;
+  amount: number;
+  /** The parts behind this share. Empty when the transaction is not split. */
+  labels: string[];
+  estimated: boolean;
+}
+
+export interface PartRow extends SplitPart {
+  transaction_id: string;
+}
+
 export interface LedgerTxn {
   id: string;
   day: string;
@@ -28,9 +43,14 @@ export interface LedgerTxn {
   refunded: number;
   kind: LedgerKind;
   status: LedgerStatus;
+  /** The category holding the most of it when the transaction is split. Money
+   *  is attributed through `shares`, never through these three. */
   category_id: string | null;
   category: string;
   category_slug: string;
+  /** `net` divided among categories when counted, the face amount otherwise.
+   *  One entry unless the transaction is split across categories. */
+  shares: LedgerShare[];
   group_id: string | null;
   group: string | null;
   /** Shared by rows the user combined into one purchase. */
@@ -86,6 +106,7 @@ export interface LedgerInputs {
     service_identity: string | null;
   }[];
   subscriptionLinks: (SubscriptionLinkRow & { label: string })[];
+  parts?: PartRow[];
 }
 
 export interface Ledger {
@@ -140,6 +161,13 @@ export function resolveLedger(input: LedgerInputs): Ledger {
     combineTag.set(r.transaction_id, tag);
   }
 
+  const partsByTxn = new Map<string, Map<number, PartRow>>();
+  for (const p of input.parts ?? []) {
+    let byPosition = partsByTxn.get(p.transaction_id);
+    if (!byPosition) partsByTxn.set(p.transaction_id, (byPosition = new Map()));
+    byPosition.set(p.position, p);
+  }
+
   const unique = new Map(input.txns.map((t) => [t.id, t]));
 
   const cashbackByMonth = new Map<string, number>();
@@ -167,7 +195,13 @@ export function resolveLedger(input: LedgerInputs): Ledger {
       status = net > 0 ? "counted" : "refunded";
     }
 
-    const cat = t.category_id ? catById.get(t.category_id) : undefined;
+    const parts = partsByTxn.has(t.id) ? [...partsByTxn.get(t.id)!.values()] : undefined;
+    const categoryId = dominantCategoryId(t, parts);
+    const cat = categoryId ? catById.get(categoryId) : undefined;
+    const shares = categoryShares(t, status === "counted" ? net : amount, parts).map((s) => {
+      const c = s.category_id ? catById.get(s.category_id) : undefined;
+      return { ...s, category: c?.name ?? UNCATEGORIZED.name, category_slug: c?.slug ?? UNCATEGORIZED.slug };
+    });
     const enr = enrichById.get(t.id);
     const day = istDay(t.transacted_at);
     return {
@@ -181,9 +215,10 @@ export function resolveLedger(input: LedgerInputs): Ledger {
       refunded,
       kind,
       status,
-      category_id: t.category_id,
+      category_id: categoryId,
       category: cat?.name ?? UNCATEGORIZED.name,
       category_slug: cat?.slug ?? UNCATEGORIZED.slug,
+      shares,
       group_id: t.group_id,
       group: t.group_id ? (groupById.get(t.group_id)?.name ?? "Unknown Group") : null,
       combine: combineTag.get(t.id) ?? null,
@@ -211,7 +246,7 @@ export function resolveLedger(input: LedgerInputs): Ledger {
  *  began, so a date-windowed load would get carry wrong. */
 export async function loadLedger(userId: string): Promise<Ledger> {
   const mine = (q: any) => q.eq("user_id", userId);
-  const [txns, refundLinks, duplicates, combines, categories, groups, enrichment, subLinks, subs] =
+  const [txns, refundLinks, duplicates, combines, categories, groups, enrichment, subLinks, subs, parts] =
     await Promise.all([
       fetchAll<RawTxn>(
         "transactions",
@@ -242,6 +277,11 @@ export async function loadLedger(userId: string): Promise<Ledger> {
         userId,
       ),
       supabase.from("subscriptions").select("id, label").eq("user_id", userId),
+      fetchAll<PartRow>(
+        "transaction_parts",
+        "id, transaction_id, position, label, category_id, amount, amount_entered",
+        mine,
+      ),
     ]);
   if (subs.error) throw new Error(`subscriptions: ${subs.error.message}`);
   const labelBySub = new Map(((subs.data ?? []) as { id: string; label: string }[]).map((s) => [s.id, s.label]));
@@ -259,6 +299,7 @@ export async function loadLedger(userId: string): Promise<Ledger> {
       amount: Number(l.amount),
       label: labelBySub.get(l.subscription_id) ?? "Unknown subscription",
     })),
+    parts,
   });
 }
 

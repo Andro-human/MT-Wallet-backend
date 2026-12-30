@@ -50,6 +50,48 @@ export function attributeTo(
   return index.remainderId ?? null;
 }
 
+export interface BudgetCharge {
+  budgetId: string | null;
+  amount: number;
+  /** A split order is one order, counted against the budget taking the most of it. */
+  countsAsOrder: boolean;
+}
+
+/** What a transaction charges to each budget. A group with a budget takes it
+ *  whole; otherwise each category share goes to its own budget, so no rupee is
+ *  charged twice. */
+export function chargesFor(
+  txn: { group_id?: string | null; shares: { category_id: string | null; amount: number }[] },
+  index: BudgetIndex,
+): BudgetCharge[] {
+  const paise = (n: number) => Math.round(n * 100);
+  if (txn.group_id) {
+    const viaGroup = index.byGroup.get(txn.group_id);
+    if (viaGroup) {
+      const total = txn.shares.reduce((sum, s) => sum + paise(s.amount), 0);
+      return [{ budgetId: viaGroup, amount: total / 100, countsAsOrder: true }];
+    }
+  }
+  const byBudget = new Map<string | null, number>();
+  for (const s of txn.shares) {
+    const id = (s.category_id ? index.byCategory.get(s.category_id) : undefined) ?? index.remainderId ?? null;
+    byBudget.set(id, (byBudget.get(id) ?? 0) + paise(s.amount));
+  }
+  let largest: string | null | undefined;
+  let largestPaise = -1;
+  for (const [id, total] of byBudget) {
+    if (total > largestPaise) {
+      largest = id;
+      largestPaise = total;
+    }
+  }
+  return [...byBudget].map(([budgetId, total]) => ({
+    budgetId,
+    amount: total / 100,
+    countsAsOrder: budgetId === largest,
+  }));
+}
+
 function addMonth(month: string): string {
   const [y, m] = month.split("-").map(Number);
   return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, "0")}`;

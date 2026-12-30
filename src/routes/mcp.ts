@@ -38,6 +38,8 @@ function buildServer(userId: string): McpServer {
         "Returns the resolved spending data for a month: totals (already refund-netted and " +
         "duplicate-excluded — the ground truth), items[] (every allocation item with its " +
         "ordinal-tagged transactions {n, d, merchant, note, amount}), income_lines, and " +
+        "(rows sharing an s tag are the category shares of one transaction: amount is the share, " +
+        "of is the whole transaction, est marks an estimated share), " +
         "known_slice_labels/known_group_labels from prior months (reuse these labels verbatim " +
         "when they fit). Call this first; group ordinals by meaning; never compute your own numbers.",
       inputSchema: {
